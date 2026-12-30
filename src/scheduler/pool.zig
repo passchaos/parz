@@ -6,6 +6,7 @@ const affinity = @import("../affinity.zig");
 const job_mod = @import("../job.zig");
 const Job = job_mod.Job;
 const ExecuteState = job_mod.ExecuteState;
+const no_execute_state = job_mod.no_execute_state;
 const ReadyOwners = @import("ready_owners.zig").ReadyOwners;
 const Options = @import("pool_options.zig").Options;
 const Worker = @import("../core.zig").Worker;
@@ -78,7 +79,9 @@ pub fn Pool(comptime Ctx: type) type {
         pinned_cpus: []u32 = &.{},
 
         execute_states: []ExecuteState,
-        execute_free: ?usize = null,
+        execute_free: usize,
+        /// Protected by execute_free_lock, like the list head.
+        execute_free_count: usize,
         /// Pool-owned dispatch scratch for high-chunk flat calls. Each object
         /// is exclusive while acquired; nested/concurrent calls fall back.
         dispatch_scratch_buffers: []align(64) u8,
@@ -186,7 +189,7 @@ pub fn Pool(comptime Ctx: type) type {
 
             for (execute_states, 0..) |*state, i| {
                 state.* = .{ .io = io, .index = i };
-                state.next_free = if (i + 1 < execute_states.len) i + 1 else null;
+                state.next_free = if (i + 1 < execute_states.len) i + 1 else no_execute_state;
             }
 
             return .{
@@ -205,7 +208,8 @@ pub fn Pool(comptime Ctx: type) type {
                     supports_background_threads,
                 .pinned_cpus = pinned_cpus,
                 .execute_states = execute_states,
-                .execute_free = if (execute_states.len != 0) 0 else null,
+                .execute_free = if (execute_states.len != 0) 0 else no_execute_state,
+                .execute_free_count = execute_states.len,
                 .dispatch_scratch_buffers = dispatch_scratch_buffers,
                 .dispatch_scratch = dispatch_scratch,
                 .ready_owners = ready_owners,
@@ -444,8 +448,13 @@ pub fn Pool(comptime Ctx: type) type {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
 
-            if (self.is_stopping.load(.monotonic) or !owner.active.load(.monotonic)) return;
-            if (@atomicLoad(?*anyopaque, &owner.shared_head.next_or_null, .acquire) != null) return;
+            const shared = self.shareManyLocked(owner, max);
+            if (shared != 0) self.wakeSharedLocked(shared, self.idle_workers.load(.monotonic));
+        }
+
+        inline fn shareManyLocked(self: *Self, owner: *Worker(Ctx), max: usize) usize {
+            if (self.is_stopping.load(.monotonic) or !owner.active.load(.monotonic)) return 0;
+            if (@atomicLoad(?*anyopaque, &owner.shared_head.next_or_null, .acquire) != null) return 0;
 
             var shared: usize = 0;
             while (shared < max) {
@@ -454,12 +463,14 @@ pub fn Pool(comptime Ctx: type) type {
                 shared += 1;
             }
             if (shared != 0) self.ready_owners.push(owner.index);
+            return shared;
+        }
 
+        inline fn wakeSharedLocked(self: *Self, shared: usize, idle: usize) void {
             // When the batch can occupy every idle lane, one broadcast replaces
             // one futex wake per job. Smaller batches keep per-job signals so
             // lanes without work are not woken. The count is stable while the
             // pool mutex is held: workers enter and leave idle under it too.
-            const idle = self.idle_workers.load(.monotonic);
             if (shared > 1 and shared >= idle) {
                 self.job_ready.broadcast(self.io);
             } else {
@@ -521,20 +532,21 @@ pub fn Pool(comptime Ctx: type) type {
             defer self.unlockExecuteFree();
             state.next_free = self.execute_free;
             self.execute_free = state.index;
+            self.execute_free_count += 1;
         }
 
         fn acquireExecuteState(self: *Self) ?*ExecuteState {
             self.lockExecuteFree();
             defer self.unlockExecuteFree();
-            const index = self.execute_free orelse {
+            const index = self.execute_free;
+            if (index == no_execute_state) {
                 self.execute_state_pressure.store(true, .monotonic);
                 return null;
-            };
+            }
             const state = &self.execute_states[index];
             self.execute_free = state.next_free;
-            state.next_free = null;
+            self.execute_free_count -= 1;
             state.io = self.io;
-            state.done = .unset;
             return state;
         }
 
@@ -571,6 +583,44 @@ pub fn Pool(comptime Ctx: type) type {
         /// heartbeat.
         pub fn kickstart(self: *Self, owner: *Worker(Ctx), max: usize) void {
             self.shareMany(owner, max);
+        }
+
+        /// Deduct already offered jobs from the startup budget. Walk only
+        /// enough jobs to exhaust capacity, and only during team admission.
+        fn unreservedCapacity(self: *Self, capacity: usize) usize {
+            if (capacity == 0) return 0;
+            var available = capacity;
+            var owner = self.ready_owners.head;
+            while (owner) |index| : (owner = self.ready_owners.links[index].next) {
+                var job = &self.workers[index].shared_head;
+                while (job.next_or_null) |next| {
+                    available -= 1;
+                    if (available == 0) return 0;
+                    job = @ptrCast(@alignCast(next));
+                }
+            }
+            return available;
+        }
+
+        /// Offer team startup jobs against capacity available at publication.
+        /// Initialize the team's target before workers can dequeue those jobs.
+        pub fn kickstartAvailable(self: *Self, owner: *Worker(Ctx), max: usize, published: *usize) void {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+
+            self.lockExecuteFree();
+            const free = self.execute_free_count;
+            self.unlockExecuteFree();
+
+            const idle = self.idle_workers.load(.monotonic);
+            const held = self.execute_states.len - free;
+            // A joined job has returned its state. Its worker may still be
+            // returning to the scheduler and not yet counted as idle.
+            const workers_available = @max(idle, self.spawned_background -| held);
+            const available = self.unreservedCapacity(@min(workers_available, free));
+            const shared = self.shareManyLocked(owner, @min(max, available));
+            published.* = shared;
+            self.wakeSharedLocked(shared, idle);
         }
 
         fn placeWorker(self: *Self, index: usize) void {
@@ -691,6 +741,8 @@ test "shared ready owners rotate fairly and state exhaustion preserves reclamati
             for (slots, 0..) |*f, index| f.initFork(task, Run.leaf, owner * 10 + index);
             pool.kickstart(caller.*, 3);
         }
+        try std.testing.expectEqual(@as(usize, 0), pool.unreservedCapacity(5));
+        try std.testing.expectEqual(@as(usize, 2), pool.unreservedCapacity(8));
         if (states != 0) {
             for (0..6) |step| {
                 const owner = step % callers.len;
@@ -717,6 +769,8 @@ test "shared ready owners rotate fairly and state exhaustion preserves reclamati
             };
         }
         try std.testing.expect(pool.ready_owners.head == null);
+        try std.testing.expectEqual(@as(usize, 8), pool.unreservedCapacity(8));
+        try std.testing.expectEqual(states, pool.execute_free_count);
         for (callers, &tasks, &futures, 0..) |caller, *task, *slots, owner| {
             try std.testing.expectEqual(@as(u64, owner * 10 + 2), slots[2].joinOrCall(task, Run.leaf));
             pool.releaseCaller(caller);
@@ -879,7 +933,7 @@ test "exhausted execution states wake ready work on capacity return across worke
         fn exhausted(pool: *Pool(void)) !void {
             for (0..20000) |_| {
                 pool.mutex.lockUncancelable(pool.io);
-                const stalled = pool.execute_free == null and pool.ready_owners.head != null and
+                const stalled = pool.execute_free == no_execute_state and pool.ready_owners.head != null and
                     pool.idle_workers.load(.monotonic) == pool.spawned_background;
                 pool.mutex.unlock(pool.io);
                 if (stalled) return;
@@ -953,7 +1007,7 @@ test "multiple capacity returns wake blocked peers before any state is consumed"
         fn idle(pool: *Pool(void)) !void {
             for (0..20000) |_| {
                 pool.mutex.lockUncancelable(pool.io);
-                const stalled = pool.execute_free == null and pool.ready_owners.head != null and
+                const stalled = pool.execute_free == no_execute_state and pool.ready_owners.head != null and
                     pool.idle_workers.load(.monotonic) == pool.spawned_background;
                 pool.mutex.unlock(pool.io);
                 if (stalled) return;

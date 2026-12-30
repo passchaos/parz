@@ -236,9 +236,11 @@ counts up to `maxInt(usize)` without overflowing `index * size` intermediates.
 
 ### Scoped teams
 
-A team uses the regular local job list and one kickstart to admit idle
-background lanes. Each worker keeps its existing context. At the admission
-deadline the caller seals membership and withdraws queued startup jobs.
+A team uses the regular local job list and one kickstart to offer startup
+jobs within the worker and execution-state capacity available at publication.
+Ready jobs already queued count against that capacity. Each worker keeps its
+existing context. When the offered jobs enter the team or the admission
+deadline passes, the caller seals membership and withdraws unclaimed jobs.
 An admitted lane stays in the scope until its owner finishes the body.
 Pool jobs on other callers can use workers outside the team.
 

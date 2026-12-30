@@ -17,8 +17,8 @@ pub const Options = struct {
     /// Includes the caller. Zero uses the pool budget up to 64 lanes.
     max_workers: usize = 0,
     wait_policy: WaitPolicy = .passive,
-    /// Take the lanes that have entered the team by this deadline. Zero takes
-    /// the ready lanes immediately after publishing the startup jobs.
+    /// Wait up to this duration for the startup jobs offered to the pool.
+    /// Zero takes the ready lanes immediately after publication.
     startup_timeout_ns: u64 = 2 * std.time.ns_per_ms,
 };
 
@@ -51,7 +51,7 @@ pub fn Team(comptime Ctx: type) type {
 
         caller: *Worker,
         wait_policy: WaitPolicy,
-        expected: usize,
+        expected: usize = 0,
         joined: std.atomic.Value(usize) = .init(0),
         ready: std.Io.Event = .unset,
         background_lanes: usize = 0,
@@ -167,45 +167,47 @@ pub fn withTeam(
     const pool = caller.pool;
     const T = Team(@TypeOf(pool.*).Context);
     const budget = if (options.max_workers != 0) @min(options.max_workers, max_lanes) else max_lanes;
-    const expected = if (caller.active.load(.monotonic) and caller.job_head.isTail() and
+    const requested = if (caller.active.load(.monotonic) and caller.job_head.isTail() and
         @atomicLoad(?*anyopaque, &caller.shared_head.next_or_null, .acquire) == null)
         @min(budget - 1, pool.spawned_background, pool.execute_states.len)
     else
         0;
-    var team = T{ .caller = caller, .wait_policy = options.wait_policy, .expected = expected };
-    if (expected == 0) return body(&team, shared);
+    var team = T{ .caller = caller, .wait_policy = options.wait_policy };
+    if (requested == 0) return body(&team, shared);
 
     var task = caller.beginFlat();
     var jobs: [max_lanes - 1]T.Future = undefined;
-    for (jobs[0..expected]) |*job| job.initFork(&task, T.workerLoop, &team);
+    for (jobs[0..requested]) |*job| job.initFork(&task, T.workerLoop, &team);
     var tail: core.Future(@TypeOf(pool.*).Context, void, void) = undefined;
     tail.initFork(&task, retain, {});
-    pool.kickstart(caller, expected);
-    tail.joinOrCall(&task, retain);
+    pool.kickstartAvailable(caller, requested, &team.expected);
+    // Startup futures are internal. Call the local fallbacks directly so a
+    // heartbeat tick cannot offer jobs beyond the admission budget.
+    if (!tail.tryJoin(&task)) retain(&task, {});
 
-    waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns);
+    if (team.expected != 0) waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns);
     team.background_lanes = team.joined.fetchOr(sealed, .acq_rel);
-    if (team.background_lanes < expected) {
+    var unoffered = requested;
+    while (unoffered > team.expected) {
+        unoffered -= 1;
+        const job = &jobs[unoffered];
+        if (!job.tryJoin(&task)) T.workerLoop(&task, job.getInput());
+    }
+    if (team.background_lanes < team.expected) {
         // Remove unclaimed startup jobs before the body can publish other
         // work on this caller. A concurrent pick-up will see sealed (or is
         // already admitted) and remains owned by the join on scope exit.
-        for (jobs[0..expected]) |*job| {
-            switch (job.job.state()) {
-                .queued_local => job.joinOrCall(&task, T.workerLoop),
-                .queued_shared => {
-                    if (!pool.reclaimShared(caller, &job.job)) continue;
-                    task.call(void, T.workerLoop, job.getInput());
-                },
-                .executing => continue,
-                .pending => unreachable,
-            }
+        for (jobs[0..team.expected]) |*job| {
+            if (job.job.state() != .queued_shared) continue;
+            if (!pool.reclaimShared(caller, &job.job)) continue;
+            T.workerLoop(&task, job.getInput());
             job.job = .pending();
         }
     }
     defer {
         team.publication.stopping = true;
         if (team.background_lanes != 0) _ = team.publish();
-        for (jobs[0..expected]) |*job| {
+        for (jobs[0..team.expected]) |*job| {
             if (job.job.handler != null) job.joinOrCall(&task, T.workerLoop);
         }
     }
@@ -292,7 +294,7 @@ test "scoped team fallback retains outstanding caller futures" {
     try std.testing.expectError(error.Stop, body_result);
 }
 
-test "scoped team removes unclaimed startup jobs and releases lanes on error" {
+test "scoped team respects busy workers and execute-state capacity" {
     const W = core.Worker(void);
     const Block = struct {
         entered: std.Io.Event = .unset,
@@ -306,10 +308,12 @@ test "scoped team removes unclaimed startup jobs and releases lanes on error" {
     };
     const Check = struct {
         owner: *W,
-        lanes: usize,
+        lanes: ?usize,
+        offered: usize,
 
         fn run(team: *Team(void), context: @This()) anyerror!void {
-            try std.testing.expectEqual(context.lanes, team.laneCount());
+            if (context.lanes) |lanes| try std.testing.expectEqual(lanes, team.laneCount());
+            try std.testing.expectEqual(context.offered, team.expected);
             try std.testing.expect(context.owner.job_head.isTail());
             try std.testing.expect(@atomicLoad(?*anyopaque, &context.owner.shared_head.next_or_null, .acquire) == null);
             return error.Stop;
@@ -317,43 +321,52 @@ test "scoped team removes unclaimed startup jobs and releases lanes on error" {
     };
 
     const io = std.testing.io;
-    var pool = try core.Pool(void).init(std.testing.allocator, io, .{
-        .workers = 1,
-        .max_workers = 1,
-        .max_callers = 2,
-        .enable_heartbeat = false,
-    });
-    defer pool.deinit();
-    try pool.start();
-    if (pool.parallelWorkerCount() != 2) return error.SkipZigTest;
-    const caller = pool.claimFlatCaller().?;
-    defer pool.releaseCaller(caller);
-    const other = pool.claimFlatCaller().?;
-    defer pool.releaseCaller(other);
+    for ([_]usize{ 1, 2, 8 }) |states| {
+        var pool = try core.Pool(void).init(std.testing.allocator, io, .{
+            .workers = 3,
+            .max_workers = 3,
+            .max_callers = 2,
+            .max_execute_states = states,
+        });
+        defer pool.deinit();
+        try pool.start();
+        if (pool.parallelWorkerCount() != 4) return error.SkipZigTest;
+        const caller = pool.claimFlatCaller().?;
+        defer pool.releaseCaller(caller);
+        const other = pool.claimFlatCaller().?;
+        defer pool.releaseCaller(other);
 
-    {
-        var block = Block{};
-        var task = other.beginFlat();
-        var blocker: core.Future(void, *Block, void) = undefined;
-        var tail: core.Future(void, void, void) = undefined;
-        blocker.initFork(&task, Block.run, &block);
-        tail.initFork(&task, retain, {});
-        pool.kickstart(other, 1);
-        tail.joinOrCall(&task, retain);
-        defer blocker.joinOrCall(&task, Block.run);
-        defer block.resume_work.set(io);
-        block.entered.waitUncancelable(io);
+        {
+            var block = Block{};
+            var task = other.beginFlat();
+            var blocker: core.Future(void, *Block, void) = undefined;
+            var tail: core.Future(void, void, void) = undefined;
+            blocker.initFork(&task, Block.run, &block);
+            tail.initFork(&task, retain, {});
+            pool.kickstart(other, 1);
+            tail.joinOrCall(&task, retain);
+            defer blocker.joinOrCall(&task, Block.run);
+            defer block.resume_work.set(io);
+            block.entered.waitUncancelable(io);
 
-        try std.testing.expectError(error.Stop, withTeam(caller, .{
-            .startup_timeout_ns = 100 * std.time.ns_per_us,
-        }, Check{ .owner = caller, .lanes = 1 }, Check.run));
-    }
+            const available: usize = @min(2, states - 1);
+            try std.testing.expectError(error.Stop, withTeam(caller, .{
+                .startup_timeout_ns = std.time.ns_per_s,
+            }, Check{ .owner = caller, .lanes = available + 1, .offered = available }, Check.run));
+        }
 
-    for (0..2) |_| {
-        try std.testing.expectError(error.Stop, withTeam(caller, .{
-            .wait_policy = .active,
-            .startup_timeout_ns = std.time.ns_per_s,
-        }, Check{ .owner = caller, .lanes = 2 }, Check.run));
+        const available: usize = @min(3, states);
+        for (0..4) |round| {
+            const wait: u64 = if (round % 2 == 0) 0 else std.time.ns_per_s;
+            try std.testing.expectError(error.Stop, withTeam(caller, .{
+                .wait_policy = .active,
+                .startup_timeout_ns = wait,
+            }, Check{
+                .owner = caller,
+                .lanes = if (wait == 0) null else available + 1,
+                .offered = available,
+            }, Check.run));
+        }
     }
 }
 

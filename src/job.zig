@@ -24,12 +24,13 @@ pub const JobState = enum(u8) {
 pub const Handler = *const fn (task: *anyopaque, job: *Job) void;
 
 const tag_bit: usize = 1;
+pub const no_execute_state = std.math.maxInt(usize);
 
 /// Out-of-line state for a job that has been handed to another worker.
 pub const ExecuteState = struct {
     io: std.Io,
     done: std.Io.Event = .unset,
-    next_free: ?usize = null,
+    next_free: usize = no_execute_state,
     index: usize = 0,
 };
 

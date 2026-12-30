@@ -156,14 +156,16 @@ try parz.withTeam(caller, .{}, values, Passes.run);
 ```
 
 `TeamOptions.max_workers` counts the caller and defaults to the pool budget
-up to 64 total lanes. The team admits ready workers for up to
-`startup_timeout_ns` (2 ms by default). A timeout of zero seals admission
-immediately after posting the startup jobs. `team.laneCount()` reports the
-admitted width, including the leader. Busy pools, zero-worker targets, and
-callers with outstanding queued work can yield a one-lane team. The body
-still runs, and all startup jobs finish before the scope returns, including
-on an error. Use the pool for one-off calls and callers that need to share
-background capacity throughout an operation.
+up to 64 total lanes. The scheduler caps the startup jobs to available worker
+and execution-state capacity after accounting for jobs already queued. The
+caller waits for those startup jobs for up to `startup_timeout_ns` (2 ms by
+default). A timeout of zero seals admission immediately after publication.
+`team.laneCount()` reports the admitted width, including the leader. Busy
+pools, zero-worker targets, and callers with outstanding queued work can
+yield a one-lane team. The body still runs, and all startup jobs finish
+before the scope returns, including on an error. Use the pool for one-off
+calls and callers that need to share background capacity throughout an
+operation.
 
 `TeamOptions.wait_policy` defaults to `.passive`, which parks idle team workers.
 `.active` polls between rounds and is intended for short bursts with dedicated
