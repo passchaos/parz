@@ -68,7 +68,7 @@ pub fn parallelFold(
         .identity = identity,
         .cancel = options.cancel,
     };
-    const dispatch_plan = plan(count, options, pool.parallelWorkerCount()) orelse {
+    const dispatch_plan = plan(count, options, executor_mod.laneCount(executor)) orelse {
         return serialFold(executor, T, shared, count, options.cancel, identity, map, combine);
     };
     const caller = executor_mod.borrowedWorker(executor) orelse (pool.claimFlatCaller() orelse {
@@ -77,7 +77,7 @@ pub fn parallelFold(
     defer if (executor_mod.borrowedWorker(executor) == null) pool.releaseCaller(caller);
     var task = caller.beginFlat();
 
-    const result = try dispatchFold(pool, &task, T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
+    const result = try dispatchFold(pool, &task, executor_mod.dispatchTeam(executor), T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
     // Dispatch has already selected any chunk error in index order. Only
     // successful reduction reaches this final cancellation checkpoint.
     try checkCancel(options.cancel);
@@ -145,7 +145,7 @@ pub fn parallelFoldInfallible(
         .identity = identity,
         .cancel = options.cancel,
     };
-    const dispatch_plan = plan(count, options, pool.parallelWorkerCount()) orelse {
+    const dispatch_plan = plan(count, options, executor_mod.laneCount(executor)) orelse {
         return serialFoldInfallible(executor, T, shared, count, options.cancel, identity, map, combine);
     };
     const caller = executor_mod.borrowedWorker(executor) orelse (pool.claimFlatCaller() orelse {
@@ -155,9 +155,9 @@ pub fn parallelFoldInfallible(
     var task = caller.beginFlat();
 
     if (options.cancel == null) {
-        return dispatchFoldValue(pool, &task, T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, ExecValue.exec, combine);
+        return dispatchFoldValue(pool, &task, executor_mod.dispatchTeam(executor), T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, ExecValue.exec, combine);
     }
-    const result = try dispatchFold(pool, &task, T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
+    const result = try dispatchFold(pool, &task, executor_mod.dispatchTeam(executor), T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
     try checkCancel(options.cancel);
     return result;
 }

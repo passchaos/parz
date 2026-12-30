@@ -234,6 +234,28 @@ counts up to `maxInt(usize)` without overflowing `index * size` intermediates.
   partition/locality guarantee, not worker-affinity or context-index binding.
   No work is redistributed from a slow static span after execution begins.
 
+### Scoped teams
+
+A team uses the regular local job list and one kickstart to admit idle
+background lanes. Each worker keeps its existing context. At the admission
+deadline the caller seals membership and withdraws queued startup jobs.
+An admitted lane stays in the scope until its owner finishes the body.
+Pool jobs on other callers can use workers outside the team.
+
+Each flat call publishes its command with a release store to a generation
+counter on the same cache line. Workers acquire that generation, execute
+their assigned ranges or dynamic claims, and release a per-lane completion
+word. The leader acquires all completions before consuming ordered results
+or reusing the command storage. Active teams poll these words. Passive
+teams wait through the pool's I/O backend. The scope joins its futures
+before freeing its caller-stack storage.
+
+An uncancelled, infallible static fold with one small result per lane can
+write each value beside its completion word. This keeps writes from
+different lanes on separate cache lines and avoids allocating a result
+array. An explicit scratch buffer, larger results, or a nested fold during
+combination use the regular dispatch storage.
+
 ### Determinism
 
 Results are stored by chunk index. Ordered combination happens after all lanes

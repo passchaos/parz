@@ -51,7 +51,7 @@ pub fn parallelForRange(
     };
 
     var runner = Runner{ .shared = &shared, .cancel = options.cancel };
-    const dispatch_plan = plan(count, options, pool.parallelWorkerCount()) orelse {
+    const dispatch_plan = plan(count, options, executor_mod.laneCount(executor)) orelse {
         return serialRange(executor, shared, count, options.cancel, run);
     };
     const caller = executor_mod.borrowedWorker(executor) orelse (pool.claimFlatCaller() orelse {
@@ -60,7 +60,7 @@ pub fn parallelForRange(
     defer if (executor_mod.borrowedWorker(executor) == null) pool.releaseCaller(caller);
     var task = caller.beginFlat();
 
-    try dispatchRange(pool, &task, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, Exec.exec);
+    try dispatchRange(pool, &task, executor_mod.dispatchTeam(executor), Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, Exec.exec);
     try checkCancel(options.cancel);
 }
 
@@ -102,7 +102,7 @@ pub fn parallelFoldRange(
     };
 
     var runner = Runner{ .shared = &shared, .cancel = options.cancel };
-    const dispatch_plan = plan(count, options, pool.parallelWorkerCount()) orelse {
+    const dispatch_plan = plan(count, options, executor_mod.laneCount(executor)) orelse {
         return serialFoldRange(executor, T, shared, count, options.cancel, identity, map_range, combine);
     };
     const caller = executor_mod.borrowedWorker(executor) orelse (pool.claimFlatCaller() orelse {
@@ -111,7 +111,7 @@ pub fn parallelFoldRange(
     defer if (executor_mod.borrowedWorker(executor) == null) pool.releaseCaller(caller);
     var task = caller.beginFlat();
 
-    const result = try dispatchFold(pool, &task, T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
+    const result = try dispatchFold(pool, &task, executor_mod.dispatchTeam(executor), T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
     try checkCancel(options.cancel);
     return result;
 }
@@ -158,7 +158,7 @@ pub fn parallelFoldRangeInfallible(
     };
 
     var runner = Runner{ .shared = &shared, .cancel = options.cancel };
-    const dispatch_plan = plan(count, options, pool.parallelWorkerCount()) orelse {
+    const dispatch_plan = plan(count, options, executor_mod.laneCount(executor)) orelse {
         return serialFoldRangeInfallible(executor, T, shared, count, options.cancel, identity, map_range, combine);
     };
     const caller = executor_mod.borrowedWorker(executor) orelse (pool.claimFlatCaller() orelse {
@@ -168,9 +168,9 @@ pub fn parallelFoldRangeInfallible(
     var task = caller.beginFlat();
 
     if (options.cancel == null) {
-        return dispatchFoldValue(pool, &task, T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, ExecValue.exec, combine);
+        return dispatchFoldValue(pool, &task, executor_mod.dispatchTeam(executor), T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, ExecValue.exec, combine);
     }
-    const result = try dispatchFold(pool, &task, T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
+    const result = try dispatchFold(pool, &task, executor_mod.dispatchTeam(executor), T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
     try checkCancel(options.cancel);
     return result;
 }

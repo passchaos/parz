@@ -1,29 +1,44 @@
-//! Resolve a pool or an explicitly borrowed worker without runtime dispatch.
+//! Resolve a pool, borrowed worker, or scoped team without runtime dispatch.
+
+fn isTeam(comptime Executor: type) bool {
+    return @hasDecl(@typeInfo(Executor).pointer.child, "is_parz_team");
+}
 
 pub fn PoolType(comptime Executor: type) type {
     const E = @typeInfo(Executor).pointer.child;
+    if (isTeam(Executor)) return E.PoolType;
     return if (@hasField(E, "pool")) @typeInfo(@TypeOf(@as(E, undefined).pool)).pointer.child else E;
 }
 
 pub fn getPool(executor: anytype) *PoolType(@TypeOf(executor)) {
+    if (comptime isTeam(@TypeOf(executor))) return executor.caller.pool;
     return if (comptime @hasField(@TypeOf(executor.*), "pool")) executor.pool else executor;
 }
 
 pub fn borrowedWorker(executor: anytype) ?*PoolType(@TypeOf(executor)).WorkerType {
+    if (comptime isTeam(@TypeOf(executor))) return executor.caller;
     return if (comptime @hasField(@TypeOf(executor.*), "pool")) executor else null;
+}
+
+pub inline fn laneCount(executor: anytype) usize {
+    return if (comptime isTeam(@TypeOf(executor))) executor.laneCount() else getPool(executor).parallelWorkerCount();
+}
+
+pub inline fn dispatchTeam(executor: anytype) if (isTeam(@TypeOf(executor))) @TypeOf(executor) else void {
+    return if (comptime isTeam(@TypeOf(executor))) executor else {};
 }
 
 /// A serial call on an explicit worker borrows its context. A pool call owns
 /// the same independent temporary context and fallback index as before.
 pub fn SerialLane(comptime Executor: type) type {
     const P = PoolType(Executor);
-    const borrowed = @hasField(@typeInfo(Executor).pointer.child, "pool");
+    const borrowed = isTeam(Executor) or @hasField(@typeInfo(Executor).pointer.child, "pool");
     return struct {
         const Self = @This();
         storage: if (borrowed) *P.WorkerType else P.WorkerType,
 
         pub fn init(executor: Executor) !Self {
-            if (comptime borrowed) return .{ .storage = executor };
+            if (comptime borrowed) return .{ .storage = borrowedWorker(executor).? };
             const pool = getPool(executor);
             return .{ .storage = .{
                 .pool = pool,

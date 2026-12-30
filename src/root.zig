@@ -24,6 +24,11 @@ pub const Worker = core.Worker;
 pub const Task = core.Task;
 pub const Future = core.Future;
 pub const CancelToken = cancel.CancelToken;
+const team = @import("parallel/team.zig");
+pub const Team = team.Team;
+pub const TeamOptions = team.Options;
+pub const TeamWaitPolicy = team.WaitPolicy;
+pub const withTeam = team.withTeam;
 
 pub const Chunk = parallel.Chunk;
 pub const ParallelSchedule = parallel.Schedule;
@@ -47,4 +52,5 @@ test {
     _ = cancel;
     _ = sync;
     _ = numa;
+    _ = team;
 }

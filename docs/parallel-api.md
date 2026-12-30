@@ -124,12 +124,61 @@ Worker calls borrow the lane's existing context; no context constructor or
 destructor is invoked for that call. A nested callback must reserve/restore
 its own arena state if outer code still needs allocations in the same context.
 
-Scratch stores ordered chunk results and lane futures, and resets after all
-futures and ordered reduction finish, including errors/cancellation. There
-is no heap fallback when an explicit available buffer is too small: the call
-returns `OutOfMemory` before callbacks and releases a claimed caller slot.
-Account for both arrays, their alignment and the larger error-union result
-type when cancellation is enabled. Scratch alignment may consume a prefix.
+### Reusing background lanes across calls
+
+`withTeam` temporarily reserves background workers from an owned caller
+lane. Pass the `*parz.Team(Ctx)` to successive flat calls in the body.
+It keeps the same workers and their contexts across those calls. Use the
+team handle on the thread that entered the scope. A nested call on that
+thread during a round runs on the leader. A callback running on a
+background lane can pass its own `*Worker(Ctx)` to a nested operation.
+
+```zig
+const Passes = struct {
+    fn update(_: *parz.Worker(void), data: []u64, chunk: parz.Chunk) anyerror!void {
+        for (data[chunk.start..chunk.end]) |*value| value.* +%= 1;
+    }
+
+    fn run(team: *parz.Team(void), data: []u64) anyerror!void {
+        for (0..32) |_| {
+            try parz.parallelForRange(team, data, data.len, .{
+                .min_chunk = 1024,
+                .schedule = .static,
+                .chunks_per_worker = 1,
+            }, update);
+        }
+    }
+};
+
+const caller = pool.claimFlatCaller() orelse return error.NoCallerSlot;
+defer pool.releaseCaller(caller);
+try parz.withTeam(caller, .{}, values, Passes.run);
+```
+
+`TeamOptions.max_workers` counts the caller and defaults to the pool budget
+up to 64 total lanes. The team admits ready workers for up to
+`startup_timeout_ns` (2 ms by default). A timeout of zero seals admission
+immediately after posting the startup jobs. `team.laneCount()` reports the
+admitted width, including the leader. Busy pools, zero-worker targets, and
+callers with outstanding queued work can yield a one-lane team. The body
+still runs, and all startup jobs finish before the scope returns, including
+on an error. Use the pool for one-off calls and callers that need to share
+background capacity throughout an operation.
+
+`TeamOptions.wait_policy` defaults to `.passive`, which parks idle team workers.
+`.active` polls between rounds and is intended for short bursts with dedicated
+CPU time. A scope retains its admitted workers until exit under either
+policy. Flat-call options still control the per-round lane budget,
+serial fallback, cancellation, and partitioning.
+
+### Dispatch scratch
+
+Scratch stores ordered chunk results and, for pool or worker dispatch,
+the round's lane futures. It resets after dispatch and ordered reduction
+finish, including errors and cancellation. An undersized available explicit
+buffer returns `OutOfMemory` before callbacks and releases a claimed caller
+slot. Account for the array types, their alignment, and the larger
+error-union result type when cancellation is enabled.
 
 A nested call using the active outer scratch takes its own standard 4 KiB
 stack fallback, then a pool-owned scratch object if one is free, otherwise the

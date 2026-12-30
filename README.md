@@ -61,6 +61,8 @@ See [docs/architecture.md](docs/architecture.md) for the full model and
 - Deterministic error selection by chunk index.
 - Explicit item-cost hints for cheap workloads, worker-based calls that reuse
   lane context, and optional caller-owned `ParallelScratch` dispatch storage.
+- Scoped `withTeam` for repeated flat calls on the same background lanes.
+  Choose passive waiting or active polling between calls.
 
 **Synchronization (`parz.sync`)**
 

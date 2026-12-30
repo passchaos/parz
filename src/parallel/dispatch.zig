@@ -43,6 +43,7 @@ fn acquireStorage(
     pool: anytype,
     scratch: ?*Scratch,
     comptime Result: type,
+    comptime needs_futures: bool,
     chunks: usize,
     lanes: usize,
     schedule: Schedule,
@@ -55,7 +56,7 @@ fn acquireStorage(
     }
     const P = @TypeOf(pool.*);
     const lane_count = @min(lanes, chunks);
-    const future_count = if (lane_count > 1) lane_count else 0;
+    const future_count = if (needs_futures and lane_count > 1) lane_count else 0;
     const results = Allocation.of(Result, chunks);
     const futures = switch (schedule) {
         .dynamic => Allocation.of(core.Future(P.Context, *anyopaque, void), future_count),
@@ -73,6 +74,7 @@ fn acquireStorage(
 pub noinline fn dispatchRange(
     pool: anytype,
     task: anytype,
+    team: anytype,
     comptime Input: type,
     runner: anytype,
     count: usize,
@@ -83,18 +85,19 @@ pub noinline fn dispatchRange(
     comptime exec: anytype,
 ) anyerror!void {
     var fallback = std.heap.stackFallback(stack_bytes, pool.allocator);
-    var lease = acquireStorage(pool, scratch, anyerror!void, chunks, lanes, schedule, &fallback);
+    var lease = acquireStorage(pool, scratch, anyerror!void, @TypeOf(team) == void, chunks, lanes, schedule, &fallback);
     defer lease.deinit();
     const allocator = lease.allocator;
     const results = try allocator.alloc(anyerror!void, chunks);
     defer allocator.free(results);
-    try runLanes(pool, task, Input, runner, count, lanes, schedule, results, allocator, exec);
+    try runLanes(pool, task, team, Input, runner, count, lanes, schedule, results, allocator, exec);
     for (results) |result| try result;
 }
 
 pub noinline fn dispatchFold(
     pool: anytype,
     task: anytype,
+    team: anytype,
     comptime T: type,
     comptime Input: type,
     runner: anytype,
@@ -108,12 +111,12 @@ pub noinline fn dispatchFold(
     comptime combine: anytype,
 ) anyerror!T {
     var fallback = std.heap.stackFallback(stack_bytes, pool.allocator);
-    var lease = acquireStorage(pool, scratch, anyerror!T, chunks, lanes, schedule, &fallback);
+    var lease = acquireStorage(pool, scratch, anyerror!T, @TypeOf(team) == void, chunks, lanes, schedule, &fallback);
     defer lease.deinit();
     const allocator = lease.allocator;
     const results = try allocator.alloc(anyerror!T, chunks);
     defer allocator.free(results);
-    try runLanes(pool, task, Input, runner, count, lanes, schedule, results, allocator, exec);
+    try runLanes(pool, task, team, Input, runner, count, lanes, schedule, results, allocator, exec);
     var total = identity;
     for (results) |result| total = combine(total, try result);
     return total;
@@ -124,6 +127,7 @@ pub noinline fn dispatchFold(
 pub noinline fn dispatchFoldValue(
     pool: anytype,
     task: anytype,
+    team: anytype,
     comptime T: type,
     comptime Input: type,
     runner: anytype,
@@ -136,15 +140,61 @@ pub noinline fn dispatchFoldValue(
     comptime exec: anytype,
     comptime combine: anytype,
 ) anyerror!T {
+    if (comptime @TypeOf(team) != void) {
+        const Team = @TypeOf(team.*);
+        if (comptime @sizeOf(T) <= Team.fold_result_bytes and @alignOf(T) <= Team.fold_result_alignment) {
+            if (scratch == null and schedule == .static and chunks == lanes and lanes > 1 and !team.fold_results_in_use) {
+                return foldStaticTeam(task, team, T, Input, runner, count, lanes, identity, exec, combine);
+            }
+        }
+    }
     var fallback = std.heap.stackFallback(stack_bytes, pool.allocator);
-    var lease = acquireStorage(pool, scratch, T, chunks, lanes, schedule, &fallback);
+    var lease = acquireStorage(pool, scratch, T, @TypeOf(team) == void, chunks, lanes, schedule, &fallback);
     defer lease.deinit();
     const allocator = lease.allocator;
     const results = try allocator.alloc(T, chunks);
     defer allocator.free(results);
-    try runLanes(pool, task, Input, runner, count, lanes, schedule, results, allocator, exec);
+    try runLanes(pool, task, team, Input, runner, count, lanes, schedule, results, allocator, exec);
     var total = identity;
     for (results) |result| total = combine(total, result);
+    return total;
+}
+
+fn foldStaticTeam(
+    task: anytype,
+    team: anytype,
+    comptime T: type,
+    comptime Input: type,
+    runner: anytype,
+    count: usize,
+    lanes: usize,
+    identity: T,
+    comptime exec: anytype,
+    comptime combine: anytype,
+) T {
+    const Task = @TypeOf(task.*);
+    const State = struct {
+        team: @TypeOf(team),
+        runner: @TypeOf(runner),
+        size: usize,
+        extra: usize,
+
+        fn run(t: *Task, raw: *anyopaque, index: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const start = index * self.size + @min(index, self.extra);
+            const chunk = Chunk{ .start = start, .end = start + self.size + @intFromBool(index < self.extra) };
+            self.team.foldResult(T, index).* = t.call(T, exec, Input{ .runner = self.runner, .chunk = chunk });
+        }
+    };
+    // A background lane publishes its value and completion on one cache
+    // line. Keep the slots borrowed through the last user combine, which may
+    // itself dispatch a nested fold on the owner.
+    team.fold_results_in_use = true;
+    defer team.fold_results_in_use = false;
+    var state = State{ .team = team, .runner = runner, .size = count / lanes, .extra = count % lanes };
+    team.dispatch(task, &state, lanes, State.run);
+    var total = identity;
+    for (0..lanes) |lane| total = combine(total, team.foldResult(T, lane).*);
     return total;
 }
 
@@ -155,6 +205,7 @@ pub noinline fn dispatchFoldValue(
 fn runLanes(
     pool: anytype,
     task: anytype,
+    team: anytype,
     comptime Input: type,
     runner: anytype,
     count: usize,
@@ -173,14 +224,15 @@ fn runLanes(
     }
 
     return switch (schedule) {
-        .dynamic => runDynamicLanes(pool, task, Input, runner, count, lanes, results, allocator, exec),
-        .static => runStaticLanes(pool, task, Input, runner, count, lanes, results, allocator, exec),
+        .dynamic => runDynamicLanes(pool, task, team, Input, runner, count, lanes, results, allocator, exec),
+        .static => runStaticLanes(pool, task, team, Input, runner, count, lanes, results, allocator, exec),
     };
 }
 
 fn runDynamicLanes(
     pool: anytype,
     task: anytype,
+    team: anytype,
     comptime Input: type,
     runner: anytype,
     count: usize,
@@ -234,6 +286,15 @@ fn runDynamicLanes(
         .extra = count % results.len,
         .claim_batch = dynamicClaimBatch(results.len),
     };
+    if (comptime @TypeOf(team) != void) {
+        const TeamRun = struct {
+            fn run(t: *Task, raw: *anyopaque, _: usize) void {
+                State.run(t, raw);
+            }
+        };
+        team.dispatch(task, &state, lanes, TeamRun.run);
+        return;
+    }
     const Fut = core.Future(P.Context, *anyopaque, void);
     const futures = try allocator.alloc(Fut, lanes);
     defer allocator.free(futures);
@@ -246,6 +307,7 @@ fn runDynamicLanes(
 fn runStaticLanes(
     pool: anytype,
     task: anytype,
+    team: anytype,
     comptime Input: type,
     runner: anytype,
     count: usize,
@@ -264,7 +326,8 @@ fn runStaticLanes(
         results: []Result,
         size: usize,
         extra: usize,
-        lanes: usize,
+        span_size: usize,
+        span_extra: usize,
 
         fn execute(self: *@This(), t: *Task, index: usize) void {
             const start = index * self.size + @min(index, self.extra);
@@ -273,10 +336,8 @@ fn runStaticLanes(
         }
 
         fn runLane(self: *@This(), t: *Task, lane: usize) void {
-            const size = self.results.len / self.lanes;
-            const extra = self.results.len % self.lanes;
-            var index = lane * size + @min(lane, extra);
-            const end = index + size + @intFromBool(lane < extra);
+            var index = lane * self.span_size + @min(lane, self.span_extra);
+            const end = index + self.span_size + @intFromBool(lane < self.span_extra);
             while (index < end) : (index += 1) self.execute(t, index);
         }
     };
@@ -291,8 +352,18 @@ fn runStaticLanes(
         .results = results,
         .size = count / results.len,
         .extra = count % results.len,
-        .lanes = lanes,
+        .span_size = results.len / lanes,
+        .span_extra = results.len % lanes,
     };
+    if (comptime @TypeOf(team) != void) {
+        const TeamRun = struct {
+            fn run(t: *Task, raw: *anyopaque, lane: usize) void {
+                LaneExec.run(t, .{ .state = raw, .lane = lane });
+            }
+        };
+        team.dispatch(task, &state, lanes, TeamRun.run);
+        return;
+    }
     const Fut = core.Future(P.Context, StaticInput, void);
     const futures = try allocator.alloc(Fut, lanes);
     defer allocator.free(futures);
