@@ -14,10 +14,10 @@ external spice checkout, Cargo/Rayon, and a GCC with OpenMP.
 | flat | 16M `u64` values | memory-bandwidth-bound parallel sum |
 | compute | 1M items, 64-round LCG | CPU-bound fold |
 
-Each benchmark alternates a serial run and a parallel run, verifies the
-checksum, and reports `serial_ns`, `parallel_ns`, and `speedup`. The runner
-interleaves the four implementations across rounds and reports outer medians
-for serial and parallel time plus their ratio.
+Each executable alternates which path runs first, checks every serial and
+parallel pair, and reports median `serial_ns`, `parallel_ns`, and `speedup`.
+The runner rotates implementations across process rounds and reports medians
+of those process medians.
 
 ## Dependencies
 
@@ -50,6 +50,10 @@ The runner builds:
 
 If `cargo`, `gcc`, or the spice checkout is missing, that implementation is
 skipped with a warning.
+
+Set `PARZ_OPENMP_CC`, `PARZ_OPENMP_CFLAGS`, and `PARZ_OPENMP_LDFLAGS` to select
+a native OpenMP toolchain. On macOS, point Clang at the libomp headers and
+runtime and supply `-Xclang -fopenmp` among its compiler flags.
 
 ## Fairness notes
 

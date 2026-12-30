@@ -333,6 +333,11 @@ fn elapsed(start: std.Io.Clock.Timestamp, io: std.Io) i96 {
     return start.untilNow(io).raw.toNanoseconds();
 }
 
+fn median(samples: []i96) i96 {
+    std.mem.sort(i96, samples, {}, std.sort.asc(i96));
+    return samples[samples.len / 2];
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
@@ -408,31 +413,35 @@ pub fn main(init: std.process.Init) !void {
 
         var serial_result: i64 = 0;
         var parallel_result: i64 = 0;
-        var serial_best: i96 = std.math.maxInt(i96);
-        var parallel_best: i96 = std.math.maxInt(i96);
-
-        for (0..9) |_| {
-            var start = now(io);
-            serial_result = serialSumFlat(values, 0);
-            const t_serial = elapsed(start, io);
-            if (t_serial < serial_best) serial_best = t_serial;
-
-            const caller = pool.claimCaller() orelse return error.NoCallerSlot;
-            start = now(io);
-            var task = caller.begin();
-            parallel_result = task.call(i64, parallelSumFlatCut, FlatCutInput{ .ctx = &ctx, .index = 0, .depth = 0 });
-            const t_parallel = elapsed(start, io);
-            pool.releaseCaller(caller);
-            if (serial_result != parallel_result) return error.ChecksumMismatch;
-            if (t_parallel < parallel_best) parallel_best = t_parallel;
+        var serial_samples: [9]i96 = undefined;
+        var parallel_samples: [9]i96 = undefined;
+        for (0..9) |rep| {
+            for (0..2) |path| {
+                if ((path == 0) == (rep % 2 == 0)) {
+                    const start = now(io);
+                    serial_result = serialSumFlat(values, 0);
+                    const t_serial = elapsed(start, io);
+                    serial_samples[rep] = t_serial;
+                } else {
+                    const caller = pool.claimCaller() orelse return error.NoCallerSlot;
+                    const start = now(io);
+                    var task = caller.begin();
+                    parallel_result = task.call(i64, parallelSumFlatCut, FlatCutInput{ .ctx = &ctx, .index = 0, .depth = 0 });
+                    const t_parallel = elapsed(start, io);
+                    pool.releaseCaller(caller);
+                    parallel_samples[rep] = t_parallel;
+                }
+            }
+            if (serial_result != parallel_result) {
+                std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
+                return error.ChecksumMismatch;
+            }
         }
-        if (serial_result != parallel_result) {
-            std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
-            return error.ChecksumMismatch;
-        }
-        const speedup = @as(f64, @floatFromInt(serial_best)) / @as(f64, @floatFromInt(parallel_best));
+        const serial_ns = median(&serial_samples);
+        const parallel_ns = median(&parallel_samples);
+        const speedup = @as(f64, @floatFromInt(serial_ns)) / @as(f64, @floatFromInt(parallel_ns));
         std.debug.print("parz tree-flat-cutoff n={d} depth={d} lanes={d} serial_ns={d} parallel_ns={d} speedup={d:.2}\n", .{
-            count, flat_cutoff_depth, lanes, serial_best, parallel_best, speedup,
+            count, flat_cutoff_depth, lanes, serial_ns, parallel_ns, speedup,
         });
         return;
     }
@@ -446,31 +455,35 @@ pub fn main(init: std.process.Init) !void {
 
         var serial_result: i64 = 0;
         var parallel_result: i64 = 0;
-        var serial_best: i96 = std.math.maxInt(i96);
-        var parallel_best: i96 = std.math.maxInt(i96);
-
-        for (0..9) |_| {
-            var start = now(io);
-            serial_result = serialSumFlat(values, 0);
-            const t_serial = elapsed(start, io);
-            if (t_serial < serial_best) serial_best = t_serial;
-
-            const caller = pool.claimCaller() orelse return error.NoCallerSlot;
-            start = now(io);
-            var task = caller.begin();
-            parallel_result = task.call(i64, parallelSumFlat, FlatInput{ .ctx = &ctx, .index = 0 });
-            const t_parallel = elapsed(start, io);
-            pool.releaseCaller(caller);
-            if (serial_result != parallel_result) return error.ChecksumMismatch;
-            if (t_parallel < parallel_best) parallel_best = t_parallel;
+        var serial_samples: [9]i96 = undefined;
+        var parallel_samples: [9]i96 = undefined;
+        for (0..9) |rep| {
+            for (0..2) |path| {
+                if ((path == 0) == (rep % 2 == 0)) {
+                    const start = now(io);
+                    serial_result = serialSumFlat(values, 0);
+                    const t_serial = elapsed(start, io);
+                    serial_samples[rep] = t_serial;
+                } else {
+                    const caller = pool.claimCaller() orelse return error.NoCallerSlot;
+                    const start = now(io);
+                    var task = caller.begin();
+                    parallel_result = task.call(i64, parallelSumFlat, FlatInput{ .ctx = &ctx, .index = 0 });
+                    const t_parallel = elapsed(start, io);
+                    pool.releaseCaller(caller);
+                    parallel_samples[rep] = t_parallel;
+                }
+            }
+            if (serial_result != parallel_result) {
+                std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
+                return error.ChecksumMismatch;
+            }
         }
-        if (serial_result != parallel_result) {
-            std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
-            return error.ChecksumMismatch;
-        }
-        const speedup = @as(f64, @floatFromInt(serial_best)) / @as(f64, @floatFromInt(parallel_best));
+        const serial_ns = median(&serial_samples);
+        const parallel_ns = median(&parallel_samples);
+        const speedup = @as(f64, @floatFromInt(serial_ns)) / @as(f64, @floatFromInt(parallel_ns));
         std.debug.print("parz tree-flat n={d} lanes={d} serial_ns={d} parallel_ns={d} speedup={d:.2}\n", .{
-            count, lanes, serial_best, parallel_best, speedup,
+            count, lanes, serial_ns, parallel_ns, speedup,
         });
         return;
     }
@@ -482,31 +495,35 @@ pub fn main(init: std.process.Init) !void {
 
         var serial_result: i64 = 0;
         var parallel_result: i64 = 0;
-        var serial_best: i96 = std.math.maxInt(i96);
-        var parallel_best: i96 = std.math.maxInt(i96);
-
-        for (0..9) |_| {
-            var start = now(io);
-            serial_result = serialSum(&nodes[0]);
-            const t_serial = elapsed(start, io);
-            if (t_serial < serial_best) serial_best = t_serial;
-
-            const caller = pool.claimCaller() orelse return error.NoCallerSlot;
-            start = now(io);
-            var task = caller.begin();
-            parallel_result = task.call(i64, parallelSumCut, CutInput{ .node = &nodes[0], .depth = 0 });
-            const t_parallel = elapsed(start, io);
-            pool.releaseCaller(caller);
-            if (serial_result != parallel_result) return error.ChecksumMismatch;
-            if (t_parallel < parallel_best) parallel_best = t_parallel;
+        var serial_samples: [9]i96 = undefined;
+        var parallel_samples: [9]i96 = undefined;
+        for (0..9) |rep| {
+            for (0..2) |path| {
+                if ((path == 0) == (rep % 2 == 0)) {
+                    const start = now(io);
+                    serial_result = serialSum(&nodes[0]);
+                    const t_serial = elapsed(start, io);
+                    serial_samples[rep] = t_serial;
+                } else {
+                    const caller = pool.claimCaller() orelse return error.NoCallerSlot;
+                    const start = now(io);
+                    var task = caller.begin();
+                    parallel_result = task.call(i64, parallelSumCut, CutInput{ .node = &nodes[0], .depth = 0 });
+                    const t_parallel = elapsed(start, io);
+                    pool.releaseCaller(caller);
+                    parallel_samples[rep] = t_parallel;
+                }
+            }
+            if (serial_result != parallel_result) {
+                std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
+                return error.ChecksumMismatch;
+            }
         }
-        if (serial_result != parallel_result) {
-            std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
-            return error.ChecksumMismatch;
-        }
-        const speedup = @as(f64, @floatFromInt(serial_best)) / @as(f64, @floatFromInt(parallel_best));
+        const serial_ns = median(&serial_samples);
+        const parallel_ns = median(&parallel_samples);
+        const speedup = @as(f64, @floatFromInt(serial_ns)) / @as(f64, @floatFromInt(parallel_ns));
         std.debug.print("parz tree-cutoff n={d} lanes={d} serial_ns={d} parallel_ns={d} speedup={d:.2}\n", .{
-            count, lanes, serial_best, parallel_best, speedup,
+            count, lanes, serial_ns, parallel_ns, speedup,
         });
         return;
     }
@@ -519,31 +536,35 @@ pub fn main(init: std.process.Init) !void {
 
         var serial_result: i64 = 0;
         var parallel_result: i64 = 0;
-        var serial_best: i96 = std.math.maxInt(i96);
-        var parallel_best: i96 = std.math.maxInt(i96);
-
-        for (0..9) |_| {
-            var start = now(io);
-            serial_result = serialSumIdx(nodes, 0);
-            const t_serial = elapsed(start, io);
-            if (t_serial < serial_best) serial_best = t_serial;
-
-            const caller = pool.claimCaller() orelse return error.NoCallerSlot;
-            start = now(io);
-            var task = caller.begin();
-            parallel_result = task.call(i64, parallelSumCtx, IdxCtxInput{ .tree = &ctx, .index = 0 });
-            const t_parallel = elapsed(start, io);
-            pool.releaseCaller(caller);
-            if (serial_result != parallel_result) return error.ChecksumMismatch;
-            if (t_parallel < parallel_best) parallel_best = t_parallel;
+        var serial_samples: [9]i96 = undefined;
+        var parallel_samples: [9]i96 = undefined;
+        for (0..9) |rep| {
+            for (0..2) |path| {
+                if ((path == 0) == (rep % 2 == 0)) {
+                    const start = now(io);
+                    serial_result = serialSumIdx(nodes, 0);
+                    const t_serial = elapsed(start, io);
+                    serial_samples[rep] = t_serial;
+                } else {
+                    const caller = pool.claimCaller() orelse return error.NoCallerSlot;
+                    const start = now(io);
+                    var task = caller.begin();
+                    parallel_result = task.call(i64, parallelSumCtx, IdxCtxInput{ .tree = &ctx, .index = 0 });
+                    const t_parallel = elapsed(start, io);
+                    pool.releaseCaller(caller);
+                    parallel_samples[rep] = t_parallel;
+                }
+            }
+            if (serial_result != parallel_result) {
+                std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
+                return error.ChecksumMismatch;
+            }
         }
-        if (serial_result != parallel_result) {
-            std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
-            return error.ChecksumMismatch;
-        }
-        const speedup = @as(f64, @floatFromInt(serial_best)) / @as(f64, @floatFromInt(parallel_best));
+        const serial_ns = median(&serial_samples);
+        const parallel_ns = median(&parallel_samples);
+        const speedup = @as(f64, @floatFromInt(serial_ns)) / @as(f64, @floatFromInt(parallel_ns));
         std.debug.print("parz tree-ctx n={d} lanes={d} serial_ns={d} parallel_ns={d} speedup={d:.2}\n", .{
-            count, lanes, serial_best, parallel_best, speedup,
+            count, lanes, serial_ns, parallel_ns, speedup,
         });
         return;
     }
@@ -555,31 +576,35 @@ pub fn main(init: std.process.Init) !void {
 
         var serial_result: i64 = 0;
         var parallel_result: i64 = 0;
-        var serial_best: i96 = std.math.maxInt(i96);
-        var parallel_best: i96 = std.math.maxInt(i96);
-
-        for (0..9) |_| {
-            var start = now(io);
-            serial_result = serialSumIdx(nodes, 0);
-            const t_serial = elapsed(start, io);
-            if (t_serial < serial_best) serial_best = t_serial;
-
-            const caller = pool.claimCaller() orelse return error.NoCallerSlot;
-            start = now(io);
-            var task = caller.begin();
-            parallel_result = task.call(i64, parallelSumIdx, IdxInput{ .nodes = nodes, .index = 0 });
-            const t_parallel = elapsed(start, io);
-            pool.releaseCaller(caller);
-            if (serial_result != parallel_result) return error.ChecksumMismatch;
-            if (t_parallel < parallel_best) parallel_best = t_parallel;
+        var serial_samples: [9]i96 = undefined;
+        var parallel_samples: [9]i96 = undefined;
+        for (0..9) |rep| {
+            for (0..2) |path| {
+                if ((path == 0) == (rep % 2 == 0)) {
+                    const start = now(io);
+                    serial_result = serialSumIdx(nodes, 0);
+                    const t_serial = elapsed(start, io);
+                    serial_samples[rep] = t_serial;
+                } else {
+                    const caller = pool.claimCaller() orelse return error.NoCallerSlot;
+                    const start = now(io);
+                    var task = caller.begin();
+                    parallel_result = task.call(i64, parallelSumIdx, IdxInput{ .nodes = nodes, .index = 0 });
+                    const t_parallel = elapsed(start, io);
+                    pool.releaseCaller(caller);
+                    parallel_samples[rep] = t_parallel;
+                }
+            }
+            if (serial_result != parallel_result) {
+                std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
+                return error.ChecksumMismatch;
+            }
         }
-        if (serial_result != parallel_result) {
-            std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
-            return error.ChecksumMismatch;
-        }
-        const speedup = @as(f64, @floatFromInt(serial_best)) / @as(f64, @floatFromInt(parallel_best));
+        const serial_ns = median(&serial_samples);
+        const parallel_ns = median(&parallel_samples);
+        const speedup = @as(f64, @floatFromInt(serial_ns)) / @as(f64, @floatFromInt(parallel_ns));
         std.debug.print("parz tree-idx n={d} lanes={d} serial_ns={d} parallel_ns={d} speedup={d:.2}\n", .{
-            count, lanes, serial_best, parallel_best, speedup,
+            count, lanes, serial_ns, parallel_ns, speedup,
         });
         return;
     }
@@ -592,34 +617,38 @@ pub fn main(init: std.process.Init) !void {
 
         var serial_result: i64 = 0;
         var parallel_result: i64 = 0;
-        var serial_best: i96 = std.math.maxInt(i96);
-        var parallel_best: i96 = std.math.maxInt(i96);
-
-        for (0..9) |_| {
-            var start = now(io);
-            serial_result = serialSum(&nodes[0]);
-            const t_serial = elapsed(start, io);
-            if (t_serial < serial_best) serial_best = t_serial;
-
-            const caller = pool.claimCaller() orelse return error.NoCallerSlot;
-            start = now(io);
-            var task = caller.begin();
-            parallel_result = if (use_err)
-                try task.call(anyerror!i64, parallelSumErr, &nodes[0])
-            else
-                task.call(i64, parallelSum, TreeWork{ .node = &nodes[0], .depth = treeDepth(count) });
-            const t_parallel = elapsed(start, io);
-            pool.releaseCaller(caller);
-            if (serial_result != parallel_result) return error.ChecksumMismatch;
-            if (t_parallel < parallel_best) parallel_best = t_parallel;
+        var serial_samples: [9]i96 = undefined;
+        var parallel_samples: [9]i96 = undefined;
+        for (0..9) |rep| {
+            for (0..2) |path| {
+                if ((path == 0) == (rep % 2 == 0)) {
+                    const start = now(io);
+                    serial_result = serialSum(&nodes[0]);
+                    const t_serial = elapsed(start, io);
+                    serial_samples[rep] = t_serial;
+                } else {
+                    const caller = pool.claimCaller() orelse return error.NoCallerSlot;
+                    const start = now(io);
+                    var task = caller.begin();
+                    parallel_result = if (use_err)
+                        try task.call(anyerror!i64, parallelSumErr, &nodes[0])
+                    else
+                        task.call(i64, parallelSum, TreeWork{ .node = &nodes[0], .depth = treeDepth(count) });
+                    const t_parallel = elapsed(start, io);
+                    pool.releaseCaller(caller);
+                    parallel_samples[rep] = t_parallel;
+                }
+            }
+            if (serial_result != parallel_result) {
+                std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
+                return error.ChecksumMismatch;
+            }
         }
-        if (serial_result != parallel_result) {
-            std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
-            return error.ChecksumMismatch;
-        }
-        const speedup = @as(f64, @floatFromInt(serial_best)) / @as(f64, @floatFromInt(parallel_best));
+        const serial_ns = median(&serial_samples);
+        const parallel_ns = median(&parallel_samples);
+        const speedup = @as(f64, @floatFromInt(serial_ns)) / @as(f64, @floatFromInt(parallel_ns));
         std.debug.print("parz tree n={d} lanes={d} serial_ns={d} parallel_ns={d} speedup={d:.2}\n", .{
-            count, lanes, serial_best, parallel_best, speedup,
+            count, lanes, serial_ns, parallel_ns, speedup,
         });
         return;
     }
@@ -632,49 +661,53 @@ pub fn main(init: std.process.Init) !void {
 
         var serial_result: u64 = 0;
         var parallel_result: u64 = 0;
-        var serial_best: i96 = std.math.maxInt(i96);
-        var parallel_best: i96 = std.math.maxInt(i96);
-
-        for (0..7) |_| {
-            var start = now(io);
-            serial_result = serialFlat(data);
-            const t_serial = elapsed(start, io);
-            if (t_serial < serial_best) serial_best = t_serial;
-
-            start = now(io);
-            parallel_result = if (use_range)
-                try parz.parallelFoldRangeInfallible(
-                    &pool,
-                    u64,
-                    data,
-                    count,
-                    .{ .min_chunk = if (min_chunk_arg != 0) min_chunk_arg else 4096, .chunks_per_worker = chunks_per_worker, .max_workers = call_cap, .schedule = schedule },
-                    0,
-                    FlatRangeMap.map,
-                    add,
-                )
-            else
-                try parz.parallelFoldInfallible(
-                    &pool,
-                    u64,
-                    data,
-                    count,
-                    .{ .min_chunk = if (min_chunk_arg != 0) min_chunk_arg else 4096, .chunks_per_worker = chunks_per_worker, .max_workers = call_cap, .schedule = schedule },
-                    0,
-                    FlatMap.map,
-                    add,
-                );
-            const t_parallel = elapsed(start, io);
-            if (serial_result != parallel_result) return error.ChecksumMismatch;
-            if (t_parallel < parallel_best) parallel_best = t_parallel;
+        var serial_samples: [7]i96 = undefined;
+        var parallel_samples: [7]i96 = undefined;
+        for (0..7) |rep| {
+            for (0..2) |path| {
+                if ((path == 0) == (rep % 2 == 0)) {
+                    const start = now(io);
+                    serial_result = serialFlat(data);
+                    const t_serial = elapsed(start, io);
+                    serial_samples[rep] = t_serial;
+                } else {
+                    const start = now(io);
+                    parallel_result = if (use_range)
+                        try parz.parallelFoldRangeInfallible(
+                            &pool,
+                            u64,
+                            data,
+                            count,
+                            .{ .min_chunk = if (min_chunk_arg != 0) min_chunk_arg else 4096, .chunks_per_worker = chunks_per_worker, .max_workers = call_cap, .schedule = schedule },
+                            0,
+                            FlatRangeMap.map,
+                            add,
+                        )
+                    else
+                        try parz.parallelFoldInfallible(
+                            &pool,
+                            u64,
+                            data,
+                            count,
+                            .{ .min_chunk = if (min_chunk_arg != 0) min_chunk_arg else 4096, .chunks_per_worker = chunks_per_worker, .max_workers = call_cap, .schedule = schedule },
+                            0,
+                            FlatMap.map,
+                            add,
+                        );
+                    const t_parallel = elapsed(start, io);
+                    parallel_samples[rep] = t_parallel;
+                }
+            }
+            if (serial_result != parallel_result) {
+                std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
+                return error.ChecksumMismatch;
+            }
         }
-        if (serial_result != parallel_result) {
-            std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
-            return error.ChecksumMismatch;
-        }
-        const speedup = @as(f64, @floatFromInt(serial_best)) / @as(f64, @floatFromInt(parallel_best));
+        const serial_ns = median(&serial_samples);
+        const parallel_ns = median(&parallel_samples);
+        const speedup = @as(f64, @floatFromInt(serial_ns)) / @as(f64, @floatFromInt(parallel_ns));
         std.debug.print("parz {s} n={d} lanes={d} serial_ns={d} parallel_ns={d} speedup={d:.2}\n", .{
-            workload, count, lanes, serial_best, parallel_best, speedup,
+            workload, count, lanes, serial_ns, parallel_ns, speedup,
         });
         return;
     }
@@ -682,36 +715,41 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, workload, "compute-inf")) {
         var serial_result: u64 = 0;
         var parallel_result: u64 = 0;
-        var serial_best: i96 = std.math.maxInt(i96);
-        var parallel_best: i96 = std.math.maxInt(i96);
-        for (0..7) |_| {
-            var start = now(io);
-            serial_result = serialCompute(count);
-            const t_serial = elapsed(start, io);
-            if (t_serial < serial_best) serial_best = t_serial;
-
-            start = now(io);
-            parallel_result = try parz.parallelFoldRangeInfallible(
-                &pool,
-                u64,
-                {},
-                count,
-                .{ .min_chunk = if (min_chunk_arg != 0) min_chunk_arg else 1024, .chunks_per_worker = chunks_per_worker, .max_workers = call_cap, .schedule = schedule },
-                0,
-                ComputeRangeMap.map,
-                add,
-            );
-            const t_parallel = elapsed(start, io);
-            if (serial_result != parallel_result) return error.ChecksumMismatch;
-            if (t_parallel < parallel_best) parallel_best = t_parallel;
+        var serial_samples: [7]i96 = undefined;
+        var parallel_samples: [7]i96 = undefined;
+        for (0..7) |rep| {
+            for (0..2) |path| {
+                if ((path == 0) == (rep % 2 == 0)) {
+                    const start = now(io);
+                    serial_result = serialCompute(count);
+                    const t_serial = elapsed(start, io);
+                    serial_samples[rep] = t_serial;
+                } else {
+                    const start = now(io);
+                    parallel_result = try parz.parallelFoldRangeInfallible(
+                        &pool,
+                        u64,
+                        {},
+                        count,
+                        .{ .min_chunk = if (min_chunk_arg != 0) min_chunk_arg else 1024, .chunks_per_worker = chunks_per_worker, .max_workers = call_cap, .schedule = schedule },
+                        0,
+                        ComputeRangeMap.map,
+                        add,
+                    );
+                    const t_parallel = elapsed(start, io);
+                    parallel_samples[rep] = t_parallel;
+                }
+            }
+            if (serial_result != parallel_result) {
+                std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
+                return error.ChecksumMismatch;
+            }
         }
-        if (serial_result != parallel_result) {
-            std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
-            return error.ChecksumMismatch;
-        }
-        const speedup = @as(f64, @floatFromInt(serial_best)) / @as(f64, @floatFromInt(parallel_best));
+        const serial_ns = median(&serial_samples);
+        const parallel_ns = median(&parallel_samples);
+        const speedup = @as(f64, @floatFromInt(serial_ns)) / @as(f64, @floatFromInt(parallel_ns));
         std.debug.print("parz compute-inf n={d} lanes={d} serial_ns={d} parallel_ns={d} speedup={d:.2}\n", .{
-            count, lanes, serial_best, parallel_best, speedup,
+            count, lanes, serial_ns, parallel_ns, speedup,
         });
         return;
     }
@@ -719,37 +757,41 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, workload, "compute")) {
         var serial_result: u64 = 0;
         var parallel_result: u64 = 0;
-        var serial_best: i96 = std.math.maxInt(i96);
-        var parallel_best: i96 = std.math.maxInt(i96);
-
-        for (0..7) |_| {
-            var start = now(io);
-            serial_result = serialCompute(count);
-            const t_serial = elapsed(start, io);
-            if (t_serial < serial_best) serial_best = t_serial;
-
-            start = now(io);
-            parallel_result = try parz.parallelFold(
-                &pool,
-                u64,
-                {},
-                count,
-                .{ .min_chunk = if (min_chunk_arg != 0) min_chunk_arg else 1024, .chunks_per_worker = chunks_per_worker, .max_workers = call_cap, .schedule = schedule },
-                0,
-                ComputeMap.map,
-                add,
-            );
-            const t_parallel = elapsed(start, io);
-            if (serial_result != parallel_result) return error.ChecksumMismatch;
-            if (t_parallel < parallel_best) parallel_best = t_parallel;
+        var serial_samples: [7]i96 = undefined;
+        var parallel_samples: [7]i96 = undefined;
+        for (0..7) |rep| {
+            for (0..2) |path| {
+                if ((path == 0) == (rep % 2 == 0)) {
+                    const start = now(io);
+                    serial_result = serialCompute(count);
+                    const t_serial = elapsed(start, io);
+                    serial_samples[rep] = t_serial;
+                } else {
+                    const start = now(io);
+                    parallel_result = try parz.parallelFold(
+                        &pool,
+                        u64,
+                        {},
+                        count,
+                        .{ .min_chunk = if (min_chunk_arg != 0) min_chunk_arg else 1024, .chunks_per_worker = chunks_per_worker, .max_workers = call_cap, .schedule = schedule },
+                        0,
+                        ComputeMap.map,
+                        add,
+                    );
+                    const t_parallel = elapsed(start, io);
+                    parallel_samples[rep] = t_parallel;
+                }
+            }
+            if (serial_result != parallel_result) {
+                std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
+                return error.ChecksumMismatch;
+            }
         }
-        if (serial_result != parallel_result) {
-            std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
-            return error.ChecksumMismatch;
-        }
-        const speedup = @as(f64, @floatFromInt(serial_best)) / @as(f64, @floatFromInt(parallel_best));
+        const serial_ns = median(&serial_samples);
+        const parallel_ns = median(&parallel_samples);
+        const speedup = @as(f64, @floatFromInt(serial_ns)) / @as(f64, @floatFromInt(parallel_ns));
         std.debug.print("parz compute n={d} lanes={d} serial_ns={d} parallel_ns={d} speedup={d:.2}\n", .{
-            count, lanes, serial_best, parallel_best, speedup,
+            count, lanes, serial_ns, parallel_ns, speedup,
         });
         return;
     }
@@ -757,36 +799,40 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, workload, "compute-chunk")) {
         var serial_result: u64 = 0;
         var parallel_result: u64 = 0;
-        var serial_best: i96 = std.math.maxInt(i96);
-        var parallel_best: i96 = std.math.maxInt(i96);
-
-        for (0..7) |_| {
-            var start = now(io);
-            serial_result = serialCompute(count);
-            const t_serial = elapsed(start, io);
-            if (t_serial < serial_best) serial_best = t_serial;
-
-            var total = std.atomic.Value(u64).init(0);
-            start = now(io);
-            try parz.parallelForRange(
-                &pool,
-                &total,
-                count,
-                .{ .min_chunk = if (min_chunk_arg != 0) min_chunk_arg else 1024, .chunks_per_worker = chunks_per_worker, .max_workers = call_cap, .schedule = schedule },
-                ChunkSum.run,
-            );
-            parallel_result = total.load(.monotonic);
-            const t_parallel = elapsed(start, io);
-            if (serial_result != parallel_result) return error.ChecksumMismatch;
-            if (t_parallel < parallel_best) parallel_best = t_parallel;
+        var serial_samples: [7]i96 = undefined;
+        var parallel_samples: [7]i96 = undefined;
+        for (0..7) |rep| {
+            for (0..2) |path| {
+                if ((path == 0) == (rep % 2 == 0)) {
+                    const start = now(io);
+                    serial_result = serialCompute(count);
+                    const t_serial = elapsed(start, io);
+                    serial_samples[rep] = t_serial;
+                } else {
+                    var total = std.atomic.Value(u64).init(0);
+                    const start = now(io);
+                    try parz.parallelForRange(
+                        &pool,
+                        &total,
+                        count,
+                        .{ .min_chunk = if (min_chunk_arg != 0) min_chunk_arg else 1024, .chunks_per_worker = chunks_per_worker, .max_workers = call_cap, .schedule = schedule },
+                        ChunkSum.run,
+                    );
+                    parallel_result = total.load(.monotonic);
+                    const t_parallel = elapsed(start, io);
+                    parallel_samples[rep] = t_parallel;
+                }
+            }
+            if (serial_result != parallel_result) {
+                std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
+                return error.ChecksumMismatch;
+            }
         }
-        if (serial_result != parallel_result) {
-            std.debug.print("mismatch serial={d} parallel={d}\n", .{ serial_result, parallel_result });
-            return error.ChecksumMismatch;
-        }
-        const speedup = @as(f64, @floatFromInt(serial_best)) / @as(f64, @floatFromInt(parallel_best));
+        const serial_ns = median(&serial_samples);
+        const parallel_ns = median(&parallel_samples);
+        const speedup = @as(f64, @floatFromInt(serial_ns)) / @as(f64, @floatFromInt(parallel_ns));
         std.debug.print("parz compute-chunk n={d} lanes={d} serial_ns={d} parallel_ns={d} speedup={d:.2}\n", .{
-            count, lanes, serial_best, parallel_best, speedup,
+            count, lanes, serial_ns, parallel_ns, speedup,
         });
         return;
     }

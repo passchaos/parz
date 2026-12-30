@@ -41,7 +41,9 @@ fn parallel_sum_tree(pool: &rayon::ThreadPool, nodes: &[Node], index: usize) -> 
 fn work(index: u64) -> u64 {
     let mut x = index.wrapping_add(0x9e3779b97f4a7c15);
     for _ in 0..64 {
-        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         x ^= x >> 17;
     }
     x
@@ -59,6 +61,34 @@ fn serial_compute(count: usize) -> u64 {
     total
 }
 
+fn timed<T>(run: &impl Fn() -> T) -> (T, u128) {
+    let start = Instant::now();
+    let result = black_box(run());
+    (result, start.elapsed().as_nanos())
+}
+
+fn paired<T: PartialEq + std::fmt::Debug, const ROUNDS: usize>(
+    serial: impl Fn() -> T,
+    parallel: impl Fn() -> T,
+) -> (u128, u128) {
+    let mut serial_samples = [0; ROUNDS];
+    let mut parallel_samples = [0; ROUNDS];
+    for round in 0..ROUNDS {
+        let ((serial_result, serial_ns), (parallel_result, parallel_ns)) = if round % 2 == 0 {
+            (timed(&serial), timed(&parallel))
+        } else {
+            let parallel_sample = timed(&parallel);
+            (timed(&serial), parallel_sample)
+        };
+        assert_eq!(serial_result, parallel_result, "checksum mismatch");
+        serial_samples[round] = serial_ns;
+        parallel_samples[round] = parallel_ns;
+    }
+    serial_samples.sort_unstable();
+    parallel_samples.sort_unstable();
+    (serial_samples[ROUNDS / 2], parallel_samples[ROUNDS / 2])
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
@@ -67,7 +97,11 @@ fn main() {
     }
     let workload = &args[1];
     let count: usize = args[2].parse().unwrap();
-    let lanes: usize = if args.len() > 3 { args[3].parse().unwrap() } else { 32 };
+    let lanes: usize = if args.len() > 3 {
+        args[3].parse().unwrap()
+    } else {
+        32
+    };
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(if lanes == 0 { 1 } else { lanes })
@@ -79,94 +113,71 @@ fn main() {
             let nodes: Vec<Node> = (0..count)
                 .map(|i| Node {
                     value: 1,
-                    left: if 2 * i + 1 < count { (2 * i + 1) as i64 } else { -1 },
-                    right: if 2 * i + 2 < count { (2 * i + 2) as i64 } else { -1 },
+                    left: if 2 * i + 1 < count {
+                        (2 * i + 1) as i64
+                    } else {
+                        -1
+                    },
+                    right: if 2 * i + 2 < count {
+                        (2 * i + 2) as i64
+                    } else {
+                        -1
+                    },
                 })
                 .collect();
-            let mut serial_result = 0i64;
-            let mut parallel_result = 0i64;
-            let mut serial_best = u128::MAX;
-            let mut parallel_best = u128::MAX;
-            for _ in 0..9 {
-                let start = Instant::now();
-                serial_result = serial_sum_tree(&nodes, 0);
-                let t = start.elapsed().as_nanos();
-                if t < serial_best { serial_best = t; }
-
-                let start = Instant::now();
-                parallel_result = pool.install(|| parallel_sum_tree(&pool, &nodes, 0));
-                let t = start.elapsed().as_nanos();
-                if t < parallel_best { parallel_best = t; }
-            }
-            black_box((serial_result, parallel_result));
-            if serial_result != parallel_result {
-                eprintln!("mismatch serial={} parallel={}", serial_result, parallel_result);
-                std::process::exit(1);
-            }
+            let (serial_ns, parallel_ns) = paired::<_, 9>(
+                || serial_sum_tree(&nodes, 0),
+                || pool.install(|| parallel_sum_tree(&pool, &nodes, 0)),
+            );
             println!(
                 "rayon tree n={} lanes={} serial_ns={} parallel_ns={} speedup={:.2}",
-                count, lanes, serial_best, parallel_best,
-                serial_best as f64 / parallel_best as f64
+                count,
+                lanes,
+                serial_ns,
+                parallel_ns,
+                serial_ns as f64 / parallel_ns as f64
             );
         }
         "flat" => {
             let data: Vec<u64> = (0..count as u64).collect();
-            let mut serial_result = 0u64;
-            let mut parallel_result = 0u64;
-            let mut serial_best = u128::MAX;
-            let mut parallel_best = u128::MAX;
-            for _ in 0..7 {
-                let start = Instant::now();
-                serial_result = serial_flat(&data);
-                let t = start.elapsed().as_nanos();
-                if t < serial_best { serial_best = t; }
-
-                let start = Instant::now();
-                parallel_result = pool.install(|| data.par_iter().copied().reduce(|| 0u64, |a, b| a.wrapping_add(b)));
-                let t = start.elapsed().as_nanos();
-                if t < parallel_best { parallel_best = t; }
-            }
-            black_box((serial_result, parallel_result));
-            if serial_result != parallel_result {
-                eprintln!("mismatch serial={} parallel={}", serial_result, parallel_result);
-                std::process::exit(1);
-            }
+            let (serial_ns, parallel_ns) = paired::<_, 7>(
+                || serial_flat(&data),
+                || {
+                    pool.install(|| {
+                        data.par_iter()
+                            .copied()
+                            .reduce(|| 0u64, |a, b| a.wrapping_add(b))
+                    })
+                },
+            );
             println!(
                 "rayon flat n={} lanes={} serial_ns={} parallel_ns={} speedup={:.2}",
-                count, lanes, serial_best, parallel_best,
-                serial_best as f64 / parallel_best as f64
+                count,
+                lanes,
+                serial_ns,
+                parallel_ns,
+                serial_ns as f64 / parallel_ns as f64
             );
         }
         "compute" => {
-            let mut serial_result = 0u64;
-            let mut parallel_result = 0u64;
-            let mut serial_best = u128::MAX;
-            let mut parallel_best = u128::MAX;
-            for _ in 0..7 {
-                let start = Instant::now();
-                serial_result = serial_compute(count);
-                let t = start.elapsed().as_nanos();
-                if t < serial_best { serial_best = t; }
-
-                let start = Instant::now();
-                parallel_result = pool.install(|| {
-                    (0..count)
-                        .into_par_iter()
-                        .map(|i| work(i as u64))
-                        .reduce(|| 0u64, |a, b| a.wrapping_add(b))
-                });
-                let t = start.elapsed().as_nanos();
-                if t < parallel_best { parallel_best = t; }
-            }
-            black_box((serial_result, parallel_result));
-            if serial_result != parallel_result {
-                eprintln!("mismatch serial={} parallel={}", serial_result, parallel_result);
-                std::process::exit(1);
-            }
+            let (serial_ns, parallel_ns) = paired::<_, 7>(
+                || serial_compute(count),
+                || {
+                    pool.install(|| {
+                        (0..count)
+                            .into_par_iter()
+                            .map(|i| work(i as u64))
+                            .reduce(|| 0u64, |a, b| a.wrapping_add(b))
+                    })
+                },
+            );
             println!(
                 "rayon compute n={} lanes={} serial_ns={} parallel_ns={} speedup={:.2}",
-                count, lanes, serial_best, parallel_best,
-                serial_best as f64 / parallel_best as f64
+                count,
+                lanes,
+                serial_ns,
+                parallel_ns,
+                serial_ns as f64 / parallel_ns as f64
             );
         }
         other => {

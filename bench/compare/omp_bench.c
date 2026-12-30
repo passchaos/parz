@@ -97,6 +97,17 @@ static uint64_t now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+static int compare_ns(const void *left, const void *right) {
+    const uint64_t a = *(const uint64_t *)left;
+    const uint64_t b = *(const uint64_t *)right;
+    return (a > b) - (a < b);
+}
+
+static uint64_t median(uint64_t *samples, size_t count) {
+    qsort(samples, count, sizeof(*samples), compare_ns);
+    return samples[count / 2];
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: %s <tree|flat|compute> <count> [lanes]\n", argv[0]);
@@ -105,6 +116,7 @@ int main(int argc, char **argv) {
     const char *workload = argv[1];
     size_t count = strtoull(argv[2], NULL, 10);
     int lanes = argc > 3 ? atoi(argv[3]) : 32;
+    omp_set_dynamic(0);
     omp_set_num_threads(lanes == 0 ? 1 : lanes);
 
     if (strcmp(workload, "tree-flat") == 0) {
@@ -113,32 +125,37 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < count; i++) values[i] = 1;
         int64_t serial_result = 0;
         int64_t parallel_result = 0;
-        uint64_t serial_best = UINT64_MAX;
-        uint64_t parallel_best = UINT64_MAX;
-        for (int rep = 0; rep < 9; rep++) {
-            uint64_t start = now_ns();
-            serial_result = serial_sum_flat(values, count, 0);
-            uint64_t t = now_ns() - start;
-            if (t < serial_best) serial_best = t;
-
-            start = now_ns();
+        uint64_t serial_samples[9], parallel_samples[9];
+        for (int rep = 0; rep < 9; ++rep) {
+            for (int path = 0; path < 2; ++path) {
+                if ((path == 0) == (rep % 2 == 0)) {
+                    uint64_t start = now_ns();
+                    serial_result = serial_sum_flat(values, count, 0);
+                    uint64_t t = now_ns() - start;
+                    serial_samples[rep] = t;
+                } else {
+                    uint64_t start = now_ns();
 #pragma omp parallel
-            {
+                    {
 #pragma omp single
-                parallel_result = parallel_sum_flat(values, count, 0, 0);
+                        parallel_result = parallel_sum_flat(values, count, 0, 0);
+                    }
+                    uint64_t t = now_ns() - start;
+                    parallel_samples[rep] = t;
+                }
             }
-            t = now_ns() - start;
-            if (t < parallel_best) parallel_best = t;
+            if (serial_result != parallel_result) {
+                fprintf(stderr, "mismatch serial=%lld parallel=%lld\n",
+                        (long long)serial_result, (long long)parallel_result);
+                free(values);
+                return 1;
+            }
         }
-        if (serial_result != parallel_result) {
-            fprintf(stderr, "mismatch serial=%lld parallel=%lld\n",
-                    (long long)serial_result, (long long)parallel_result);
-            free(values);
-            return 1;
-        }
+        uint64_t serial_ns = median(serial_samples, 9);
+        uint64_t parallel_ns = median(parallel_samples, 9);
         printf("openmp tree-flat n=%zu lanes=%d serial_ns=%llu parallel_ns=%llu speedup=%.2f\n",
-               count, lanes, (unsigned long long)serial_best, (unsigned long long)parallel_best,
-               (double)serial_best / (double)parallel_best);
+               count, lanes, (unsigned long long)serial_ns, (unsigned long long)parallel_ns,
+               (double)serial_ns / (double)parallel_ns);
         free(values);
         return 0;
     }
@@ -153,32 +170,37 @@ int main(int argc, char **argv) {
         }
         int64_t serial_result = 0;
         int64_t parallel_result = 0;
-        uint64_t serial_best = UINT64_MAX;
-        uint64_t parallel_best = UINT64_MAX;
-        for (int rep = 0; rep < 9; rep++) {
-            uint64_t start = now_ns();
-            serial_result = serial_sum(nodes, 0);
-            uint64_t t = now_ns() - start;
-            if (t < serial_best) serial_best = t;
-
-            start = now_ns();
+        uint64_t serial_samples[9], parallel_samples[9];
+        for (int rep = 0; rep < 9; ++rep) {
+            for (int path = 0; path < 2; ++path) {
+                if ((path == 0) == (rep % 2 == 0)) {
+                    uint64_t start = now_ns();
+                    serial_result = serial_sum(nodes, 0);
+                    uint64_t t = now_ns() - start;
+                    serial_samples[rep] = t;
+                } else {
+                    uint64_t start = now_ns();
 #pragma omp parallel
-            {
+                    {
 #pragma omp single
-                parallel_result = parallel_sum(nodes, 0, 0);
+                        parallel_result = parallel_sum(nodes, 0, 0);
+                    }
+                    uint64_t t = now_ns() - start;
+                    parallel_samples[rep] = t;
+                }
             }
-            t = now_ns() - start;
-            if (t < parallel_best) parallel_best = t;
+            if (serial_result != parallel_result) {
+                fprintf(stderr, "mismatch serial=%lld parallel=%lld\n",
+                        (long long)serial_result, (long long)parallel_result);
+                free(nodes);
+                return 1;
+            }
         }
-        if (serial_result != parallel_result) {
-            fprintf(stderr, "mismatch serial=%lld parallel=%lld\n",
-                    (long long)serial_result, (long long)parallel_result);
-            free(nodes);
-            return 1;
-        }
+        uint64_t serial_ns = median(serial_samples, 9);
+        uint64_t parallel_ns = median(parallel_samples, 9);
         printf("openmp tree n=%zu lanes=%d serial_ns=%llu parallel_ns=%llu speedup=%.2f\n",
-               count, lanes, (unsigned long long)serial_best, (unsigned long long)parallel_best,
-               (double)serial_best / (double)parallel_best);
+               count, lanes, (unsigned long long)serial_ns, (unsigned long long)parallel_ns,
+               (double)serial_ns / (double)parallel_ns);
         free(nodes);
         return 0;
     }
@@ -189,30 +211,35 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < count; i++) data[i] = i;
         uint64_t serial_result = 0;
         uint64_t parallel_result = 0;
-        uint64_t serial_best = UINT64_MAX;
-        uint64_t parallel_best = UINT64_MAX;
-        for (int rep = 0; rep < 7; rep++) {
-            uint64_t start = now_ns();
-            serial_result = serial_flat(data, count);
-            uint64_t t = now_ns() - start;
-            if (t < serial_best) serial_best = t;
-
-            parallel_result = 0;
-            start = now_ns();
+        uint64_t serial_samples[7], parallel_samples[7];
+        for (int rep = 0; rep < 7; ++rep) {
+            for (int path = 0; path < 2; ++path) {
+                if ((path == 0) == (rep % 2 == 0)) {
+                    uint64_t start = now_ns();
+                    serial_result = serial_flat(data, count);
+                    uint64_t t = now_ns() - start;
+                    serial_samples[rep] = t;
+                } else {
+                    parallel_result = 0;
+                    uint64_t start = now_ns();
 #pragma omp parallel for reduction(+:parallel_result) schedule(static)
-            for (size_t i = 0; i < count; i++) parallel_result += data[i];
-            t = now_ns() - start;
-            if (t < parallel_best) parallel_best = t;
+                    for (size_t i = 0; i < count; i++) parallel_result += data[i];
+                    uint64_t t = now_ns() - start;
+                    parallel_samples[rep] = t;
+                }
+            }
+            if (serial_result != parallel_result) {
+                fprintf(stderr, "mismatch serial=%llu parallel=%llu\n",
+                        (unsigned long long)serial_result, (unsigned long long)parallel_result);
+                free(data);
+                return 1;
+            }
         }
-        if (serial_result != parallel_result) {
-            fprintf(stderr, "mismatch serial=%llu parallel=%llu\n",
-                    (unsigned long long)serial_result, (unsigned long long)parallel_result);
-            free(data);
-            return 1;
-        }
+        uint64_t serial_ns = median(serial_samples, 7);
+        uint64_t parallel_ns = median(parallel_samples, 7);
         printf("openmp flat n=%zu lanes=%d serial_ns=%llu parallel_ns=%llu speedup=%.2f\n",
-               count, lanes, (unsigned long long)serial_best, (unsigned long long)parallel_best,
-               (double)serial_best / (double)parallel_best);
+               count, lanes, (unsigned long long)serial_ns, (unsigned long long)parallel_ns,
+               (double)serial_ns / (double)parallel_ns);
         free(data);
         return 0;
     }
@@ -220,29 +247,34 @@ int main(int argc, char **argv) {
     if (strcmp(workload, "compute") == 0) {
         uint64_t serial_result = 0;
         uint64_t parallel_result = 0;
-        uint64_t serial_best = UINT64_MAX;
-        uint64_t parallel_best = UINT64_MAX;
-        for (int rep = 0; rep < 7; rep++) {
-            uint64_t start = now_ns();
-            serial_result = serial_compute(count);
-            uint64_t t = now_ns() - start;
-            if (t < serial_best) serial_best = t;
-
-            parallel_result = 0;
-            start = now_ns();
+        uint64_t serial_samples[7], parallel_samples[7];
+        for (int rep = 0; rep < 7; ++rep) {
+            for (int path = 0; path < 2; ++path) {
+                if ((path == 0) == (rep % 2 == 0)) {
+                    uint64_t start = now_ns();
+                    serial_result = serial_compute(count);
+                    uint64_t t = now_ns() - start;
+                    serial_samples[rep] = t;
+                } else {
+                    parallel_result = 0;
+                    uint64_t start = now_ns();
 #pragma omp parallel for reduction(+:parallel_result) schedule(static)
-            for (size_t i = 0; i < count; i++) parallel_result += work((uint64_t)i);
-            t = now_ns() - start;
-            if (t < parallel_best) parallel_best = t;
+                    for (size_t i = 0; i < count; i++) parallel_result += work((uint64_t)i);
+                    uint64_t t = now_ns() - start;
+                    parallel_samples[rep] = t;
+                }
+            }
+            if (serial_result != parallel_result) {
+                fprintf(stderr, "mismatch serial=%llu parallel=%llu\n",
+                        (unsigned long long)serial_result, (unsigned long long)parallel_result);
+                return 1;
+            }
         }
-        if (serial_result != parallel_result) {
-            fprintf(stderr, "mismatch serial=%llu parallel=%llu\n",
-                    (unsigned long long)serial_result, (unsigned long long)parallel_result);
-            return 1;
-        }
+        uint64_t serial_ns = median(serial_samples, 7);
+        uint64_t parallel_ns = median(parallel_samples, 7);
         printf("openmp compute n=%zu lanes=%d serial_ns=%llu parallel_ns=%llu speedup=%.2f\n",
-               count, lanes, (unsigned long long)serial_best, (unsigned long long)parallel_best,
-               (double)serial_best / (double)parallel_best);
+               count, lanes, (unsigned long long)serial_ns, (unsigned long long)parallel_ns,
+               (double)serial_ns / (double)parallel_ns);
         return 0;
     }
 

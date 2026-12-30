@@ -9,6 +9,7 @@ implementations across rounds and reports outer medians per cell.
 import argparse
 import os
 import re
+import shlex
 import shutil
 import statistics
 import subprocess
@@ -61,31 +62,42 @@ def run(cmd, cwd=ROOT, check=True):
 
 
 def build(args):
+    built = {"parz"}
     zig_cmd = ["zig", "build", "bench-compare", "-Doptimize=ReleaseFast"]
     spice_dir = os.environ.get("SPICE_DIR")
     if spice_dir:
         zig_cmd.append(f"-Dspice-dir={spice_dir}")
     run(zig_cmd)
+    if spice_dir:
+        built.add("spice")
 
     if shutil.which("cargo"):
         result = run(["cargo", "build", "--release"], cwd=COMPARE / "rayon-bench", check=False)
-        if result.returncode != 0:
+        if result.returncode == 0:
+            built.add("rayon")
+        else:
             print("cargo build failed; skipping Rayon", file=sys.stderr)
     else:
         print("cargo not found; skipping Rayon", file=sys.stderr)
 
-    if shutil.which("gcc"):
+    cc = shlex.split(os.environ.get("PARZ_OPENMP_CC", "gcc"))
+    cflags = shlex.split(os.environ.get("PARZ_OPENMP_CFLAGS", "-O3 -march=native -fno-tree-vectorize -fopenmp"))
+    ldflags = shlex.split(os.environ.get("PARZ_OPENMP_LDFLAGS", ""))
+    if cc and shutil.which(cc[0]):
         result = run([
-            "gcc", "-O3", "-march=native", "-fno-tree-vectorize", "-fopenmp",
-            "-o", str(COMPARE / "omp_bench"), str(COMPARE / "omp_bench.c"),
+            *cc, *cflags, str(COMPARE / "omp_bench.c"), *ldflags,
+            "-o", str(COMPARE / "omp_bench"),
         ], check=False)
-        if result.returncode != 0:
-            print("gcc build failed; skipping OpenMP", file=sys.stderr)
+        if result.returncode == 0:
+            built.add("openmp")
+        else:
+            print("OpenMP build failed; skipping OpenMP", file=sys.stderr)
     else:
-        print("gcc not found; skipping OpenMP", file=sys.stderr)
+        print("OpenMP compiler unavailable; skipping OpenMP", file=sys.stderr)
+    return built
 
 
-def discover_impls(args):
+def discover_impls():
     impls = {
         "parz": {
             "path": ROOT / "zig-out" / "bin" / "compare-parz",
@@ -122,10 +134,8 @@ def main():
     if args.lanes < 1:
         parser.error("--lanes must be at least 1")
 
-    if not args.no_build:
-        build(args)
-
-    impls = discover_impls(args)
+    built = None if args.no_build else build(args)
+    impls = {name: info for name, info in discover_impls().items() if built is None or name in built}
     if "parz" not in impls or not impls["parz"]["path"].exists():
         raise SystemExit("compare-parz was not built; run zig build bench-compare")
 
