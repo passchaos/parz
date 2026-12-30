@@ -15,8 +15,7 @@ python3 scripts/perf_gate.py --parity-only --rounds 3 \
     --output "${PARZ_PARITY_OUTPUT:-/tmp/parz-small-tree-parity}"
 zig test src/root.zig -fsingle-threaded -OReleaseSafe
 zig test src/root.zig -fsanitize-thread -OReleaseSafe
-zig test src/root.zig -target wasm32-wasi -mcpu=generic+atomics \
-    -OReleaseSafe --test-no-exec
+zig build test-compile -Dtarget=wasm32-wasi -Doptimize=ReleaseSafe
 for target in x86_64-windows-gnu aarch64-macos x86_64-linux-musl; do
     zig test src/root.zig -target "$target" -OReleaseSafe --test-no-exec \
         -femit-bin="/tmp/parz-cross-$target-test"

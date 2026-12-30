@@ -28,26 +28,6 @@ pub const ChunkCursor = struct {
     }
 };
 
-pub inline fn plannedLaneCount(options: Options, worker_count: usize) usize {
-    const requested_lanes = if (options.max_workers == 0)
-        worker_count
-    else
-        @min(options.max_workers, worker_count);
-    return @max(requested_lanes, 1);
-}
-
-/// Cap lanes by estimated useful work. A cheap call should not wake lanes
-/// that cannot stay busy for a useful interval. Without an item estimate the
-/// plan is unchanged, so callers that do not opt in keep the exact old
-/// distribution.
-pub inline fn plannedLaneCountForWork(count: usize, options: Options, worker_count: usize) usize {
-    const lanes = plannedLaneCount(options, worker_count);
-    if (options.estimated_item_ns == 0 or options.min_parallel_lane_ns == 0) return lanes;
-    const work_ns = count *| options.estimated_item_ns;
-    const useful_lanes = @max(work_ns / @max(options.min_parallel_lane_ns, 1), 1);
-    return @min(lanes, useful_lanes);
-}
-
 /// One atomic claim per chunk makes the dynamic cursor the bottleneck only
 /// when a caller requests many small chunks. Above that point, claim a few
 /// adjacent chunks per cursor update. Small and default chunk plans keep the
@@ -56,56 +36,52 @@ pub inline fn dynamicClaimBatch(chunks: usize) usize {
     return @max(1, @min(@as(usize, 8), chunks / 512));
 }
 
-pub fn plannedChunkCount(count: usize, options: Options, worker_count: usize) usize {
-    if (count == 0) return 0;
-    const min_chunk = @max(options.min_chunk, 1);
-    const by_chunk = @max(count / min_chunk, 1);
-    const lanes = plannedLaneCountForWork(count, options, worker_count);
-    const by_lanes = lanes *| @max(options.chunks_per_worker, 1);
-    const cap = @max(options.max_chunks, 1);
-    return @max(1, @min(@min(by_chunk, by_lanes), cap));
-}
+pub const Plan = struct {
+    chunks: usize,
+    lanes: usize,
+};
 
-/// Small flat calls are dominated by caller-slot setup, future allocation and
-/// worker wake-up. Run them on the caller instead. A call that cannot produce
-/// at least one chunk per lane cannot use the pool effectively either.
-pub fn shouldRunSerial(count: usize, options: Options, worker_count: usize) bool {
-    if (options.serial_threshold == 0) return false;
-    if (count < options.serial_threshold) return true;
-    if (options.estimated_item_ns != 0 and
-        count *| options.estimated_item_ns < options.min_parallel_ns) return true;
-    return plannedChunkCount(count, options, worker_count) <
-        plannedLaneCountForWork(count, options, worker_count);
-}
-
-test "cost estimate adds a saturating work guard without changing explicit dispatch" {
-    for (1..6) |workers| {
-        try std.testing.expect(shouldRunSerial(4096, .{ .estimated_item_ns = 1 }, workers));
-        try std.testing.expect(shouldRunSerial(8192, .{ .estimated_item_ns = 1 }, workers));
-        try std.testing.expect(!shouldRunSerial(65536, .{ .estimated_item_ns = 1 }, workers));
-        try std.testing.expect(!shouldRunSerial(8192, .{ .estimated_item_ns = 100 }, workers));
-        try std.testing.expect(!shouldRunSerial(8192, .{}, workers));
-        try std.testing.expect(!shouldRunSerial(8192, .{ .estimated_item_ns = std.math.maxInt(usize) }, workers));
-        try std.testing.expect(!shouldRunSerial(16, .{ .estimated_item_ns = 1, .serial_threshold = 0 }, workers));
+/// Null selects the direct serial path. A requested chunked call retains its
+/// partitions even with a single lane, including on single-threaded targets.
+pub fn plan(count: usize, options: Options, worker_count: usize) ?Plan {
+    if (count == 0 or count < options.serial_threshold) return null;
+    const force_chunks = options.serial_threshold == 0;
+    const work_ns: ?usize = options.estimated_work_ns orelse
+        if (options.estimated_item_ns != 0) count *| options.estimated_item_ns else null;
+    var lanes = @max(1, if (options.max_workers == 0) worker_count else @min(worker_count, options.max_workers));
+    if (work_ns) |estimated| {
+        if (!force_chunks and estimated < options.min_parallel_ns) return null;
+        if (options.min_parallel_lane_ns != 0) {
+            lanes = @min(lanes, @max(1, estimated / options.min_parallel_lane_ns));
+        }
     }
+
+    const by_grain = @max(1, count / @max(1, options.min_chunk));
+    const limit = @min(by_grain, @max(1, options.max_chunks));
+    lanes = @min(lanes, limit);
+    if (!force_chunks and lanes == 1) return null;
+    return .{ .lanes = lanes, .chunks = @min(limit, lanes *| @max(1, options.chunks_per_worker)) };
 }
 
-test "work estimate caps lanes without changing plans that omit it" {
-    for (1..9) |workers| {
-        // No estimate: the original lane plan is untouched.
-        try std.testing.expectEqual(plannedLaneCount(.{}, workers), plannedLaneCountForWork(65536, .{}, workers));
-        try std.testing.expectEqual(plannedLaneCount(.{}, workers), plannedLaneCountForWork(16, .{}, workers));
+test "planning uses fewer lanes when there are fewer usable chunks" {
+    for (2..9) |workers| {
+        try std.testing.expectEqual(Plan{ .chunks = 2, .lanes = 2 }, plan(8192, .{ .min_chunk = 4096 }, workers).?);
+        try std.testing.expectEqual(Plan{ .chunks = 3, .lanes = @min(3, workers) }, plan(8192, .{ .max_chunks = 3 }, workers).?);
+    }
+    try std.testing.expect(plan(8192, .{}, 1) == null);
+    try std.testing.expectEqual(Plan{ .chunks = 16, .lanes = 1 }, plan(8192, .{ .serial_threshold = 0 }, 1).?);
+    try std.testing.expect(plan(8192, .{ .max_chunks = 1 }, 8) == null);
+}
 
-        // 100us of useful work at 20us per lane needs five lanes, not eight.
-        const estimate = Options{ .estimated_item_ns = 1 };
-        try std.testing.expectEqual(@min(plannedLaneCount(estimate, workers), 5), plannedLaneCountForWork(100_000, estimate, workers));
-        // Explicit max_workers still caps first.
-        const capped = Options{ .estimated_item_ns = 1, .max_workers = 2 };
-        try std.testing.expectEqual(@min(plannedLaneCount(capped, workers), 2), plannedLaneCountForWork(65536, capped, workers));
-        // Disabling the lane floor restores the raw plan.
-        const disabled = Options{ .estimated_item_ns = 1, .min_parallel_lane_ns = 0 };
-        try std.testing.expectEqual(plannedLaneCount(disabled, workers), plannedLaneCountForWork(65536, disabled, workers));
-        // At least one lane is always planned.
-        try std.testing.expectEqual(@as(usize, 1), plannedLaneCountForWork(1, .{ .estimated_item_ns = 1 }, workers));
+test "total work estimates cover sub-nanosecond items and cap lane count" {
+    for (2..9) |workers| {
+        try std.testing.expect(plan(4096, .{ .estimated_item_ns = 1 }, workers) == null);
+        try std.testing.expect(plan(65536, .{ .estimated_work_ns = 4100, .estimated_item_ns = 10 }, workers) == null);
+        try std.testing.expect(plan(65536, .{ .estimated_work_ns = 0 }, workers) == null);
+        try std.testing.expectEqual(@min(workers, 3), plan(65536, .{ .estimated_item_ns = 1 }, workers).?.lanes);
+        try std.testing.expectEqual(@min(workers, 5), plan(65536, .{ .estimated_work_ns = 100_000 }, workers).?.lanes);
+        try std.testing.expectEqual(@as(usize, 2), plan(65536, .{ .estimated_work_ns = 100_000, .max_workers = 2 }, workers).?.lanes);
+        try std.testing.expectEqual(workers, plan(65536, .{ .estimated_item_ns = std.math.maxInt(usize) }, workers).?.lanes);
+        try std.testing.expectEqual(@as(usize, 1), plan(16, .{ .estimated_work_ns = 2, .serial_threshold = 0 }, workers).?.lanes);
     }
 }

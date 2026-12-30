@@ -11,9 +11,8 @@ const builtin = @import("builtin");
 /// Placement policy for `pinnedCpuList`. Defaults preserve the original
 /// one-logical-CPU-per-physical-core order.
 pub const CpuPolicy = struct {
-    /// Sort selected CPUs by descending sysfs `cpu_capacity`, so hybrid CPUs
-    /// use performance cores before efficiency cores. Missing sysfs data keeps
-    /// the original order.
+    /// Sort each tier by scheduler capacity or, when unavailable, maximum
+    /// reported CPU frequency. Incomplete data preserves the original order.
     prefer_performance_cores: bool = false,
     /// Append SMT siblings after every physical core has one logical CPU.
     use_smt_siblings: bool = false,
@@ -43,7 +42,12 @@ pub fn pinnedCpuList(allocator: std.mem.Allocator, io: std.Io, policy: CpuPolicy
     defer allocator.free(first);
     const capacity = try allocator.alloc(u64, allowed.items.len);
     defer allocator.free(capacity);
-    @memset(capacity, 0);
+    if (!policy.prefer_performance_cores or
+        (!readCpuMetrics(io, allocator, allowed.items, capacity, "cpu_capacity") and
+            !readCpuMetrics(io, allocator, allowed.items, capacity, "cpufreq/cpuinfo_max_freq")))
+    {
+        @memset(capacity, 0);
+    }
     var path_buf: [128]u8 = undefined;
     for (allowed.items, 0..) |cpu, index| {
         first[index] = true;
@@ -60,9 +64,6 @@ pub fn pinnedCpuList(allocator: std.mem.Allocator, io: std.Io, policy: CpuPolicy
         ) catch continue;
         defer allocator.free(content);
         first[index] = !hasEarlierAllowedSibling(allowed.items, cpu, content);
-        if (policy.prefer_performance_cores) {
-            capacity[index] = readCpuCapacity(io, allocator, cpu) orelse 0;
-        }
     }
 
     const selected = try allocator.alloc(u32, allowed.items.len);
@@ -84,49 +85,45 @@ pub fn buildCpuOrder(
 ) usize {
     std.debug.assert(allowed.len == first.len and allowed.len == capacity.len);
     var count: usize = 0;
-    for (allowed, 0..) |cpu, index| {
-        if (first[index]) {
-            out[count] = cpu;
+    for (first, 0..) |primary, index| {
+        if (primary) {
+            out[count] = @intCast(index);
             count += 1;
         }
     }
+    const primary_count = count;
     if (policy.use_smt_siblings) {
-        for (allowed, 0..) |cpu, index| {
-            if (!first[index]) {
-                out[count] = cpu;
+        for (first, 0..) |primary, index| {
+            if (!primary) {
+                out[count] = @intCast(index);
                 count += 1;
             }
         }
     }
     if (policy.prefer_performance_cores) {
-        // Stable insertion sort by descending capacity; CPU lists are tiny.
-        var i: usize = 1;
-        while (i < count) : (i += 1) {
-            const cpu = out[i];
-            const cpu_capacity = capacityOf(allowed, capacity, cpu);
-            var j = i;
-            while (j > 0 and capacityOf(allowed, capacity, out[j - 1]) < cpu_capacity) : (j -= 1) {
-                out[j] = out[j - 1];
-            }
-            out[j] = cpu;
-        }
+        std.mem.sort(u32, out[0..primary_count], capacity, higherCapacity);
+        std.mem.sort(u32, out[primary_count..count], capacity, higherCapacity);
     }
+    for (out[0..count]) |*index| index.* = allowed[index.*];
     return count;
 }
 
-fn capacityOf(allowed: []const u32, capacity: []const u64, cpu: u32) u64 {
-    for (allowed, 0..) |candidate, index| {
-        if (candidate == cpu) return capacity[index];
-    }
-    return 0;
+fn higherCapacity(capacity: []const u64, a: u32, b: u32) bool {
+    if (capacity[a] == capacity[b]) return a < b;
+    return capacity[a] > capacity[b];
 }
 
-fn readCpuCapacity(io: std.Io, allocator: std.mem.Allocator, cpu: u32) ?u64 {
+fn readCpuMetrics(io: std.Io, allocator: std.mem.Allocator, cpus: []const u32, out: []u64, metric: []const u8) bool {
+    for (cpus, out) |cpu, *value| value.* = readCpuMetric(io, allocator, cpu, metric) orelse return false;
+    return true;
+}
+
+fn readCpuMetric(io: std.Io, allocator: std.mem.Allocator, cpu: u32, metric: []const u8) ?u64 {
     var path_buf: [128]u8 = undefined;
     const path = std.fmt.bufPrint(
         &path_buf,
-        "/sys/devices/system/cpu/cpu{d}/cpu_capacity",
-        .{cpu},
+        "/sys/devices/system/cpu/cpu{d}/{s}",
+        .{ cpu, metric },
     ) catch return null;
     const content = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(32)) catch return null;
     defer allocator.free(content);
@@ -162,14 +159,16 @@ pub fn effectiveCpuCount() usize {
     return std.Thread.getCpuCount() catch 1;
 }
 
-/// Pin the calling thread to `cpu`. No-op outside Linux.
-pub fn pinCurrentThread(cpu: u32) void {
-    if (comptime builtin.os.tag != .linux) return;
+/// Report whether Linux accepted pinning the calling thread to `cpu`.
+pub fn pinCurrentThread(cpu: u32) bool {
+    if (comptime builtin.os.tag != .linux) return false;
     const word = cpu / @bitSizeOf(usize);
     const bit = cpu % @bitSizeOf(usize);
     var set = std.mem.zeroes(std.os.linux.cpu_set_t);
+    if (word >= set.len) return false;
     set[word] = @as(usize, 1) << @intCast(bit);
-    std.os.linux.sched_setaffinity(0, &set) catch {};
+    std.os.linux.sched_setaffinity(0, &set) catch return false;
+    return true;
 }
 
 /// NUMA node the calling thread is currently running on, if known.
@@ -188,9 +187,9 @@ pub fn currentNumaNode() ?u16 {
     return @intCast(node);
 }
 
-/// Apply `MPOL_PREFERRED` for `node` to the calling thread on Linux.
-pub fn applyNumaPreferred(node: u16) void {
-    if (comptime builtin.os.tag != .linux) return;
+/// Report whether Linux accepted `MPOL_PREFERRED` for the calling thread.
+pub fn applyNumaPreferred(node: u16) bool {
+    if (comptime builtin.os.tag != .linux) return false;
 
     const word_bits = @bitSizeOf(usize);
     var mask: [65536 / word_bits]usize = undefined;
@@ -198,13 +197,13 @@ pub fn applyNumaPreferred(node: u16) void {
     @memset(mask[0..word], 0);
     mask[word] = @as(usize, 1) << @intCast(node % word_bits);
     const MPOL_PREFERRED: usize = 1;
-    _ = std.os.linux.syscall3(
+    return std.os.linux.syscall3(
         .set_mempolicy,
         MPOL_PREFERRED,
         @intFromPtr(&mask),
         // Linux reads maxnode - 1 bits.
         @as(usize, node) + 2,
-    );
+    ) == 0;
 }
 
 test "affinity: first allowed siblings survive restricted CPU sets" {
@@ -232,6 +231,13 @@ test "affinity: topology policies order physical cores, siblings and capacity" {
     try std.testing.expectEqualSlices(u32, &.{ 2, 0 }, out[0..2]);
 
     try std.testing.expectEqual(@as(usize, 4), buildCpuOrder(&allowed, &first, &capacity, .{
+        .prefer_performance_cores = true,
+        .use_smt_siblings = true,
+    }, &out));
+    try std.testing.expectEqualSlices(u32, &.{ 2, 0, 3, 1 }, &out);
+
+    const same_sibling_capacity = [_]u64{ 100, 100, 200, 200 };
+    try std.testing.expectEqual(@as(usize, 4), buildCpuOrder(&allowed, &first, &same_sibling_capacity, .{
         .prefer_performance_cores = true,
         .use_smt_siblings = true,
     }, &out));

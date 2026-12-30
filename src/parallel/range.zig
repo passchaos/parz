@@ -9,10 +9,7 @@ const Options = types.Options;
 const CancelToken = @import("../cancel.zig").CancelToken;
 const executor_mod = @import("executor.zig");
 const checkCancel = @import("cancellation.zig").checkCancel;
-const planning = @import("planning.zig");
-const plannedLaneCountForWork = planning.plannedLaneCountForWork;
-const plannedChunkCount = planning.plannedChunkCount;
-const shouldRunSerial = planning.shouldRunSerial;
+const plan = @import("planning.zig").plan;
 const dispatch = @import("dispatch.zig");
 const serial = @import("serial.zig");
 const dispatchRange = dispatch.dispatchRange;
@@ -54,18 +51,16 @@ pub fn parallelForRange(
     };
 
     var runner = Runner{ .shared = &shared, .cancel = options.cancel };
-    if (shouldRunSerial(count, options, pool.parallelWorkerCount())) {
+    const dispatch_plan = plan(count, options, pool.parallelWorkerCount()) orelse {
         return serialRange(executor, shared, count, options.cancel, run);
-    }
+    };
     const caller = executor_mod.borrowedWorker(executor) orelse (pool.claimFlatCaller() orelse {
         return serialRange(executor, shared, count, options.cancel, run);
     });
     defer if (executor_mod.borrowedWorker(executor) == null) pool.releaseCaller(caller);
     var task = caller.beginFlat();
 
-    const chunks = plannedChunkCount(count, options, pool.parallelWorkerCount());
-    const lanes = plannedLaneCountForWork(count, options, pool.parallelWorkerCount());
-    try dispatchRange(pool, &task, Input, &runner, count, chunks, lanes, options.schedule, options.scratch, Exec.exec);
+    try dispatchRange(pool, &task, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, Exec.exec);
     try checkCancel(options.cancel);
 }
 
@@ -107,18 +102,16 @@ pub fn parallelFoldRange(
     };
 
     var runner = Runner{ .shared = &shared, .cancel = options.cancel };
-    if (shouldRunSerial(count, options, pool.parallelWorkerCount())) {
+    const dispatch_plan = plan(count, options, pool.parallelWorkerCount()) orelse {
         return serialFoldRange(executor, T, shared, count, options.cancel, identity, map_range, combine);
-    }
+    };
     const caller = executor_mod.borrowedWorker(executor) orelse (pool.claimFlatCaller() orelse {
         return serialFoldRange(executor, T, shared, count, options.cancel, identity, map_range, combine);
     });
     defer if (executor_mod.borrowedWorker(executor) == null) pool.releaseCaller(caller);
     var task = caller.beginFlat();
 
-    const chunks = plannedChunkCount(count, options, pool.parallelWorkerCount());
-    const lanes = plannedLaneCountForWork(count, options, pool.parallelWorkerCount());
-    const result = try dispatchFold(pool, &task, T, Input, &runner, count, chunks, lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
+    const result = try dispatchFold(pool, &task, T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
     try checkCancel(options.cancel);
     return result;
 }
@@ -165,23 +158,42 @@ pub fn parallelFoldRangeInfallible(
     };
 
     var runner = Runner{ .shared = &shared, .cancel = options.cancel };
-    if (shouldRunSerial(count, options, pool.parallelWorkerCount())) {
+    const dispatch_plan = plan(count, options, pool.parallelWorkerCount()) orelse {
         return serialFoldRangeInfallible(executor, T, shared, count, options.cancel, identity, map_range, combine);
-    }
+    };
     const caller = executor_mod.borrowedWorker(executor) orelse (pool.claimFlatCaller() orelse {
         return serialFoldRangeInfallible(executor, T, shared, count, options.cancel, identity, map_range, combine);
     });
     defer if (executor_mod.borrowedWorker(executor) == null) pool.releaseCaller(caller);
     var task = caller.beginFlat();
 
-    const chunks = plannedChunkCount(count, options, pool.parallelWorkerCount());
-    const lanes = plannedLaneCountForWork(count, options, pool.parallelWorkerCount());
     if (options.cancel == null) {
-        return dispatchFoldValue(pool, &task, T, Input, &runner, count, chunks, lanes, options.schedule, options.scratch, identity, ExecValue.exec, combine);
+        return dispatchFoldValue(pool, &task, T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, ExecValue.exec, combine);
     }
-    const result = try dispatchFold(pool, &task, T, Input, &runner, count, chunks, lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
+    const result = try dispatchFold(pool, &task, T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
     try checkCancel(options.cancel);
     return result;
+}
+
+test "parallelForRange uses the available chunks with extra lanes" {
+    const grain = 4096;
+    const Run = struct {
+        fn range(_: *core.Worker(void), ends: *[2]usize, chunk: Chunk) anyerror!void {
+            if (chunk.start % grain != 0 or chunk.start / grain >= ends.len) return error.InvalidPartition;
+            ends[chunk.start / grain] = chunk.end;
+        }
+    };
+    for (0..5) |workers| {
+        var pool = try core.Pool(void).init(std.testing.allocator, std.testing.io, .{ .workers = workers, .max_workers = workers });
+        defer pool.deinit();
+        try pool.start();
+        const expected: [2]usize = if (pool.parallelWorkerCount() > 1) .{ grain, 2 * grain } else .{ 2 * grain, 0 };
+        for (0..4) |_| {
+            var ends: [2]usize = @splat(0);
+            try parallelForRange(&pool, &ends, 2 * grain, .{ .min_chunk = grain }, Run.range);
+            try std.testing.expectEqual(expected, ends);
+        }
+    }
 }
 
 test "parallelForRange partitions uneven counts into nonempty ordered ranges" {

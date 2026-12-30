@@ -14,11 +14,13 @@ const ToolOptions = struct {
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const single_threaded: ?bool = if (target.result.cpu.arch.isWasm()) true else null;
 
     const parz_mod = b.addModule("parz", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .single_threaded = single_threaded,
     });
 
     const lib_tests = b.addTest(.{ .root_module = parz_mod });
@@ -28,6 +30,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("test/integration.zig"),
         .target = target,
         .optimize = optimize,
+        .single_threaded = single_threaded,
         .imports = &.{.{ .name = "parz", .module = parz_mod }},
     });
     const integration_tests = b.addTest(.{ .root_module = integration_mod });
@@ -36,6 +39,9 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run parz tests");
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_integration_tests.step);
+    const test_compile = b.step("test-compile", "Compile parz tests for the selected target");
+    test_compile.dependOn(&lib_tests.step);
+    test_compile.dependOn(&integration_tests.step);
 
     // Checks and benchmarks share the same shape: a parz-importing executable
     // plus a named run step. Keep the wiring here so each entry stays a
@@ -51,6 +57,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b_.path(options.source),
                 .target = resolved_target,
                 .optimize = options.optimize,
+                .single_threaded = parz.single_threaded,
                 .imports = &.{.{ .name = "parz", .module = parz }},
             });
             const exe = b_.addExecutable(.{
@@ -66,6 +73,15 @@ pub fn build(b: *std.Build) void {
             return step;
         }
     }.add;
+
+    _ = addTool(b, parz_mod, target, .{
+        .name = "parz-fold-example",
+        .source = "examples/fold.zig",
+        .step = "example-fold",
+        .description = "Run the range fold example",
+        .optimize = optimize,
+        .forward_args = false,
+    });
 
     _ = addTool(b, parz_mod, target, .{
         .name = "parz-numa-check",
@@ -266,6 +282,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("bench/compare/parz_bench.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        .single_threaded = single_threaded,
         .imports = &.{.{ .name = "parz", .module = parz_mod }},
     });
     const compare_parz = b.addExecutable(.{
@@ -281,11 +298,13 @@ pub fn build(b: *std.Build) void {
             .root_source_file = .{ .cwd_relative = spice_root },
             .target = target,
             .optimize = .ReleaseFast,
+            .single_threaded = single_threaded,
         });
         const compare_spice_mod = b.createModule(.{
             .root_source_file = b.path("bench/compare/spice_bench.zig"),
             .target = target,
             .optimize = .ReleaseFast,
+            .single_threaded = single_threaded,
             .imports = &.{.{ .name = "spice", .module = spice_mod }},
         });
         const compare_spice = b.addExecutable(.{

@@ -88,6 +88,7 @@ pub const Semaphore = struct {
 ///
 /// The completion counter is atomic so the common `done` path takes no mutex.
 /// Only the last completion locks the wait group to broadcast to sleepers.
+/// The outstanding member count is bounded by maxInt(usize) / 2.
 pub const WaitGroup = struct {
     // Leave a nonzero state between the final subtraction and the last
     // access to the mutex/condition. Zero is the lifetime barrier for wait.

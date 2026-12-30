@@ -9,10 +9,7 @@ const Options = types.Options;
 const CancelToken = @import("../cancel.zig").CancelToken;
 const executor_mod = @import("executor.zig");
 const checkCancel = @import("cancellation.zig").checkCancel;
-const planning = @import("planning.zig");
-const plannedLaneCountForWork = planning.plannedLaneCountForWork;
-const plannedChunkCount = planning.plannedChunkCount;
-const shouldRunSerial = planning.shouldRunSerial;
+const plan = @import("planning.zig").plan;
 const dispatch = @import("dispatch.zig");
 const serial = @import("serial.zig");
 const cancel_block = @import("cancellation.zig").cancel_block;
@@ -71,18 +68,16 @@ pub fn parallelFold(
         .identity = identity,
         .cancel = options.cancel,
     };
-    if (shouldRunSerial(count, options, pool.parallelWorkerCount())) {
+    const dispatch_plan = plan(count, options, pool.parallelWorkerCount()) orelse {
         return serialFold(executor, T, shared, count, options.cancel, identity, map, combine);
-    }
+    };
     const caller = executor_mod.borrowedWorker(executor) orelse (pool.claimFlatCaller() orelse {
         return serialFold(executor, T, shared, count, options.cancel, identity, map, combine);
     });
     defer if (executor_mod.borrowedWorker(executor) == null) pool.releaseCaller(caller);
     var task = caller.beginFlat();
 
-    const chunks = plannedChunkCount(count, options, pool.parallelWorkerCount());
-    const lanes = plannedLaneCountForWork(count, options, pool.parallelWorkerCount());
-    const result = try dispatchFold(pool, &task, T, Input, &runner, count, chunks, lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
+    const result = try dispatchFold(pool, &task, T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
     // Dispatch has already selected any chunk error in index order. Only
     // successful reduction reaches this final cancellation checkpoint.
     try checkCancel(options.cancel);
@@ -150,21 +145,19 @@ pub fn parallelFoldInfallible(
         .identity = identity,
         .cancel = options.cancel,
     };
-    if (shouldRunSerial(count, options, pool.parallelWorkerCount())) {
+    const dispatch_plan = plan(count, options, pool.parallelWorkerCount()) orelse {
         return serialFoldInfallible(executor, T, shared, count, options.cancel, identity, map, combine);
-    }
+    };
     const caller = executor_mod.borrowedWorker(executor) orelse (pool.claimFlatCaller() orelse {
         return serialFoldInfallible(executor, T, shared, count, options.cancel, identity, map, combine);
     });
     defer if (executor_mod.borrowedWorker(executor) == null) pool.releaseCaller(caller);
     var task = caller.beginFlat();
 
-    const chunks = plannedChunkCount(count, options, pool.parallelWorkerCount());
-    const lanes = plannedLaneCountForWork(count, options, pool.parallelWorkerCount());
     if (options.cancel == null) {
-        return dispatchFoldValue(pool, &task, T, Input, &runner, count, chunks, lanes, options.schedule, options.scratch, identity, ExecValue.exec, combine);
+        return dispatchFoldValue(pool, &task, T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, ExecValue.exec, combine);
     }
-    const result = try dispatchFold(pool, &task, T, Input, &runner, count, chunks, lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
+    const result = try dispatchFold(pool, &task, T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
     try checkCancel(options.cancel);
     return result;
 }

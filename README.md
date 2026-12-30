@@ -80,6 +80,9 @@ See [docs/architecture.md](docs/architecture.md) for the full model and
 
 ## Quick start
 
+Run `zig build example-fold` to compile and execute the complete range fold.
+Keep the pool at a stable address from `start` through `deinit`. [Example](examples/fold.zig)
+
 ```zig
 const std = @import("std");
 const parz = @import("parz");
@@ -197,11 +200,10 @@ zig build test -Doptimize=ReleaseSafe
 zig test src/root.zig -fsanitize-thread -OReleaseSafe
 zig test src/root.zig -fsingle-threaded -OReleaseSafe
 
-# WASM compile-only check (blocking primitives need atomics).
-zig test src/root.zig -target wasm32-wasi -mcpu=generic+atomics \
-    -OReleaseSafe --test-no-exec
+# Compile the serial test suite for ordinary WASI without atomics.
+zig build test-compile -Dtarget=wasm32-wasi -Doptimize=ReleaseSafe
 
-# All core gates, including cross-target compile checks.
+# Core and fixed-CPU performance gates on Linux.
 scripts/check.sh
 ```
 
@@ -209,13 +211,13 @@ Benchmarks print `serial_ns`, `parallel_ns`, and `speedup`, and verify the
 checksum before reporting. Common commands:
 
 ```sh
-zig build bench-tree-sum -- 1000000
-zig build bench-parallel-for -- 16000000
-zig build bench-compute -- 1000000
-zig build bench-2d
-zig build bench-sync
+zig build bench-tree-sum -Doptimize=ReleaseFast -- 1000000
+zig build bench-parallel-for -Doptimize=ReleaseFast -- 16000000
+zig build bench-compute -Doptimize=ReleaseFast -- 1000000
+zig build bench-2d -Doptimize=ReleaseFast
+zig build bench-sync -Doptimize=ReleaseFast
 zig build bench-spsc -Doptimize=ReleaseFast -- 3000000 1024 24 26 9
-zig build bench                          # all primary benchmarks
+zig build bench -Doptimize=ReleaseFast    # all primary benchmarks
 ```
 
 The explicit small-input parity gate uses a fixed CPU set:
@@ -256,4 +258,4 @@ Validation evidence is indexed in
 ## License
 
 The scheduler core is derived from judofyr/spice, distributed under the BSD
-Zero Clause License (0BSD), Copyright (c) 2024 Magnus Holm. See `LICENSE.txt`.
+Zero Clause License (0BSD), Copyright (c) 2024 Magnus Holm. [LICENSE](LICENSE) · [LICENSE.txt](LICENSE.txt)

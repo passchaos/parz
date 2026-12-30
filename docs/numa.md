@@ -35,7 +35,10 @@ var pool = try parz.Pool(void).init(allocator, io, .{
   workers.
 - `Options.auto_numa` uses the node of the CPU the worker is currently running
   on (Linux `getcpu`). Best combined with `pin_workers = true`.
-- Unsupported targets and failed policy requests are no-ops for the pool.
+- Failed placement requests leave pool startup usable. Query
+  `Pool.workerPlacement(index)` for the requested node and the preferred node
+  the kernel accepted. An absent `preferred_numa_node` means the pool applied
+  no policy for that worker.
 
 ## NumaAllocator
 

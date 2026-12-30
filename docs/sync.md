@@ -121,10 +121,13 @@ const written = try queue.putSlice(io, pending);
 const read = try queue.getSlice(io, received);
 ```
 
-`tryPut`/`tryGet` and `tryPutSlice`/`tryGetSlice` are non-blocking. Blocking
-forms wait for at least one slot/value and then return the transferred prefix,
-so a caller always knows its progress. Unused output suffixes remain untouched.
-`putSlice`/`getSlice` are cancelable through `std.Io`.
+`tryPut`/`tryGet` and their slice variants can wait to acquire the mutex. They
+return zero progress once they observe a full or empty queue. Blocking forms
+wait for at least one slot or value and transfer the available prefix. Unused
+output suffixes remain untouched. Blocking calls are cancelable through `std.Io`.
+
+End producer and consumer calls before `deinit`. For a channel that must wake
+blocked consumers on close and let them drain pending values, use `std.Io.Queue`.
 
 ## Treiber stack
 
@@ -185,10 +188,12 @@ group.done(io);
 group.wait(io);
 ```
 
-The completion counter is atomic, so `done` and `doneMany` take no mutex unless
-they perform the final completion; only that last member locks the group to
-wake sleepers. `wait` also returns without locking when every member already
-finished. `waitCancelable` remains a cancellation point.
+Only the last `done` or `doneMany` takes the mutex to wake sleepers. Waiters
+return after that member's final access to the group. With every waiter gone,
+the owner may then release the storage or add members for the next round.
+`wait` returns with an atomic load when the group has already finished.
+`waitCancelable` remains a cancellation point. The total outstanding count
+can reach `maxInt(usize) / 2`.
 
 ## Validation
 

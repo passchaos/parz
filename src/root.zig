@@ -18,6 +18,7 @@ pub const numa = @import("numa.zig");
 pub const NumaAllocator = numa.NumaAllocator;
 
 pub const Pool = core.Pool;
+pub const WorkerPlacement = @import("scheduler/pool.zig").WorkerPlacement;
 pub const Options = core.Options;
 pub const Worker = core.Worker;
 pub const Task = core.Task;

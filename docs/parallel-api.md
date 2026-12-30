@@ -40,7 +40,9 @@ pub const Options = struct {
     serial_threshold: usize = 4096,
     cancel: ?*CancelToken = null,
     estimated_item_ns: usize = 0,
+    estimated_work_ns: ?usize = null,
     min_parallel_ns: usize = 50 * std.time.ns_per_us,
+    min_parallel_lane_ns: usize = 20 * std.time.ns_per_us,
     scratch: ?*parz.ParallelScratch = null,
 };
 ```
@@ -53,25 +55,41 @@ pub const Options = struct {
 - `schedule` — `.dynamic` (default) or `.static`; see below.
 - `max_workers` — per-call lane cap including the caller. `0` uses all
   available lanes.
-- `serial_threshold` — run serially below this item count. Set to `0` to force
-  parallelism.
+- `serial_threshold` — run serially below this item count. Set to `0` to keep
+  chunked execution when an owned caller lane is available. The input shape,
+  work per lane and pool availability determine concurrency.
 - `cancel` — optional cooperative cancellation token.
-- `estimated_item_ns` — an explicit estimate of useful item cost; zero keeps
-  existing planning. A nonzero estimate runs serially when saturating
-  `count * estimated_item_ns < min_parallel_ns`. This guard is additional to
-  `serial_threshold`; setting that threshold to zero still forces dispatch.
+- `estimated_item_ns` — an estimate of serial nanoseconds per item. Work is
+  estimated as saturating `count * estimated_item_ns` when the value is nonzero.
+- `estimated_work_ns` — optional estimate of the whole call's serial duration.
+  It takes precedence over the per-item hint and can express sub-nanosecond
+  item costs. A value of `0` denotes negligible work.
 - `min_parallel_ns` — minimum estimated useful work before dispatch. Measure
   the callback to choose an estimate and budget; the library does not sample
   callbacks or infer cost from fallibility.
-- `min_parallel_lane_ns` — when `estimated_item_ns` is nonzero, cap lanes by
+- `min_parallel_lane_ns` — when a work estimate is supplied, cap lanes by
   useful work per lane so cheap calls do not wake lanes that cannot stay busy.
   `0` disables the cap. Plans without an estimate are unchanged.
 - `scratch` — optional strict reusable dispatch buffer; see below.
 
-For lightweight scans, `.estimated_item_ns = 1` avoids the 4096-item wake-up
-boundary and caps lanes by useful work on the measured host. Keep the default
-zero estimate for unknown cost callbacks and tune heavy kernels independently.
-The item estimate is not a platform-independent performance guarantee.
+For a scan that takes about 4 µs serially on the target CPU, set
+`.estimated_work_ns = 4 * std.time.ns_per_us`. The default 50 µs work floor
+holds that call on the caller. `serial_threshold = 0` skips the item and
+total-work floors while retaining the per-lane work floor.
+
+## Pool ownership
+
+`Options.workers = 0` chooses the background worker count automatically.
+`Options.max_workers = 0` disables background workers.
+`ParallelOptions.max_workers = 0` lets a flat call use the pool's available
+lane budget, including the caller.
+
+Call `start` once at the pool's final address before claiming caller slots, and
+publish it to other threads after `start` returns. A direct flat call on an
+unstarted pool uses a temporary serial lane. Keep worker pointers on their
+owning thread and release each caller after its calls and futures complete.
+The allocator and context hooks must support concurrent calls if the pool is
+shared. Keep the allocator and I/O backend alive through `deinit`.
 
 ## Reusing caller context and dispatch storage
 
@@ -276,6 +294,10 @@ Cancellation is cooperative. A cancelled flat call joins all started lane
 futures before returning, so its input and scratch storage can be released
 after the call unwinds.
 
+Completed callbacks keep their side effects. Make callbacks idempotent if
+callers will retry a cancelled or fallible operation. Scratch allocation
+errors occur before dispatch, so those errors leave callback output untouched.
+
 Ordering rules:
 
 - A callback error takes precedence over cancellation observed at that
@@ -340,9 +362,10 @@ Already-cancelled nonempty serial calls return before constructing a context.
 Flat calls run serially when:
 
 - the input is smaller than `serial_threshold`;
-- the call cannot produce at least one chunk per lane;
+- the work estimate is below its floor or only one useful lane remains;
 - no caller slot is available;
-- the target is single-threaded/WASM.
+- the target is single-threaded or WASM. With `serial_threshold = 0`, the
+  caller can still execute multiple chunks serially.
 
 The fallback is a real code path, not an error path. It uses the same callback
 contract, checks cancellation, and preserves ordered errors. Every fallback

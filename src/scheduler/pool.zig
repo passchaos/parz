@@ -16,6 +16,15 @@ const heartbeat_pacing = @import("../core.zig").heartbeat_pacing;
 const initContext = @import("context.zig").initContext;
 const deinitContext = @import("context.zig").deinitContext;
 const Scratch = @import("../parallel/scratch.zig").Scratch;
+const supports_background_threads = !builtin.single_threaded and !builtin.cpu.arch.isWasm();
+
+/// Requests and successful assignments recorded when a background lane starts.
+pub const WorkerPlacement = struct {
+    requested_cpu: ?u32 = null,
+    pinned_cpu: ?u32 = null,
+    requested_numa_node: ?u16 = null,
+    preferred_numa_node: ?u16 = null,
+};
 
 pub fn Pool(comptime Ctx: type) type {
     return struct {
@@ -80,6 +89,7 @@ pub fn Pool(comptime Ctx: type) type {
         execute_free_lock: std.atomic.Value(bool) = .init(false),
         ready_owners: ReadyOwners,
         execute_state_pressure: std.atomic.Value(bool) = .init(false),
+        placements: []WorkerPlacement,
 
         pub fn init(
             allocator: std.mem.Allocator,
@@ -90,7 +100,7 @@ pub fn Pool(comptime Ctx: type) type {
                 if (options.context_init == null) return error.MissingContextInit;
             }
 
-            const pinned_cpus: []u32 = if (options.pin_workers)
+            const pinned_cpus: []u32 = if (supports_background_threads and options.pin_workers)
                 try affinity.pinnedCpuList(allocator, io, .{
                     .prefer_performance_cores = options.prefer_performance_cores,
                     .use_smt_siblings = options.use_smt_siblings,
@@ -98,7 +108,9 @@ pub fn Pool(comptime Ctx: type) type {
             else
                 &.{};
             errdefer allocator.free(pinned_cpus);
-            const cpu_count = if (!builtin.single_threaded and pinned_cpus.len != 0)
+            const cpu_count = if (!supports_background_threads)
+                1
+            else if (pinned_cpus.len != 0)
                 pinned_cpus.len
             else
                 affinity.effectiveCpuCount();
@@ -107,7 +119,7 @@ pub fn Pool(comptime Ctx: type) type {
             else
                 options.workers;
             const pin_cap = if (pinned_cpus.len != 0) pinned_cpus.len else std.math.maxInt(usize);
-            const background_count = @min(@min(requested, options.max_workers), pin_cap);
+            const background_count = if (supports_background_threads) @min(requested, options.max_workers, pin_cap) else 0;
             const caller_count = @max(options.max_callers, 1);
 
             const background_storage = try allocator.alloc(Worker(Ctx), background_count);
@@ -116,6 +128,12 @@ pub fn Pool(comptime Ctx: type) type {
             errdefer allocator.free(caller_storage);
             const background_threads = try allocator.alloc(std.Thread, background_count);
             errdefer allocator.free(background_threads);
+            const placements: []WorkerPlacement = if (builtin.os.tag == .linux and
+                (pinned_cpus.len != 0 or options.numa_node != null or options.auto_numa))
+                try allocator.alloc(WorkerPlacement, background_count)
+            else
+                &.{};
+            errdefer allocator.free(placements);
             const workers = try allocator.alloc(*Worker(Ctx), background_count + caller_count);
             errdefer allocator.free(workers);
             const caller_busy = try allocator.alloc(std.atomic.Value(bool), caller_count);
@@ -184,13 +202,14 @@ pub fn Pool(comptime Ctx: type) type {
                 .caller_busy = caller_busy,
                 .pacing_enabled = options.adaptive_heartbeat and options.enable_heartbeat and
                     !options.park_idle_heartbeat and background_count != 0 and
-                    !builtin.single_threaded,
+                    supports_background_threads,
                 .pinned_cpus = pinned_cpus,
                 .execute_states = execute_states,
                 .execute_free = if (execute_states.len != 0) 0 else null,
                 .dispatch_scratch_buffers = dispatch_scratch_buffers,
                 .dispatch_scratch = dispatch_scratch,
                 .ready_owners = ready_owners,
+                .placements = placements,
             };
         }
 
@@ -235,7 +254,7 @@ pub fn Pool(comptime Ctx: type) type {
             self.worker_count = n;
 
             var spawned: usize = 0;
-            if (!builtin.single_threaded) {
+            if (supports_background_threads) {
                 while (spawned < self.background_count) : (spawned += 1) {
                     self.background_threads[spawned] = std.Thread.spawn(
                         .{ .stack_size = self.options.worker_stack_size },
@@ -266,7 +285,7 @@ pub fn Pool(comptime Ctx: type) type {
                 self.workers_ready.waitUncancelable(self.io);
             }
 
-            if (self.options.enable_heartbeat and spawned != 0 and !builtin.single_threaded) {
+            if (supports_background_threads and self.options.enable_heartbeat and spawned != 0) {
                 self.heartbeat_thread = std.Thread.spawn(
                     .{ .stack_size = 256 * 1024 },
                     heartbeatWorker,
@@ -276,7 +295,8 @@ pub fn Pool(comptime Ctx: type) type {
         }
 
         pub fn deinit(self: *Self) void {
-            if (self.started) {
+            std.debug.assert(self.active_callers.load(.monotonic) == 0);
+            if (supports_background_threads and self.started and self.spawned_background != 0) {
                 self.mutex.lockUncancelable(self.io);
                 self.is_stopping.store(true, .release);
                 self.job_ready.broadcast(self.io);
@@ -300,6 +320,7 @@ pub fn Pool(comptime Ctx: type) type {
             if (self.background_storage.len != 0) self.allocator.free(self.background_storage);
             if (self.caller_storage.len != 0) self.allocator.free(self.caller_storage);
             if (self.background_threads.len != 0) self.allocator.free(self.background_threads);
+            self.allocator.free(self.placements);
             if (self.workers.len != 0) self.allocator.free(self.workers);
             if (self.caller_busy.len != 0) self.allocator.free(self.caller_busy);
             if (self.pinned_cpus.len != 0) self.allocator.free(self.pinned_cpus);
@@ -316,6 +337,12 @@ pub fn Pool(comptime Ctx: type) type {
             return self.spawned_background + 1;
         }
 
+        /// Placement recorded at start. Returns null for an unspawned lane.
+        pub fn workerPlacement(self: *const Self, index: usize) ?WorkerPlacement {
+            if (index >= self.spawned_background) return null;
+            return if (self.placements.len != 0) self.placements[index] else .{};
+        }
+
         /// Claim a caller slot. The returned worker is already registered in
         /// the pool's worker list, so its queued jobs can be shared.
         pub fn claimCaller(self: *Self) ?*Worker(Ctx) {
@@ -329,6 +356,7 @@ pub fn Pool(comptime Ctx: type) type {
         }
 
         fn claimCallerKind(self: *Self, wants_heartbeat: bool) ?*Worker(Ctx) {
+            if (!self.started) return null;
             for (self.caller_storage, 0..) |*w, i| {
                 if (self.caller_busy[i].cmpxchgStrong(false, true, .acq_rel, .monotonic) != null) continue;
                 _ = self.active_callers.fetchAdd(1, .acq_rel);
@@ -545,24 +573,28 @@ pub fn Pool(comptime Ctx: type) type {
             self.shareMany(owner, max);
         }
 
-        fn applyNumaPolicy(self: *Self) void {
+        fn placeWorker(self: *Self, index: usize) void {
             if (comptime builtin.os.tag != .linux) return;
-            const node: u16 = self.options.numa_node orelse
-                (if (self.options.auto_numa) affinity.currentNumaNode() orelse return else return);
-            affinity.applyNumaPreferred(node);
-        }
+            if (self.placements.len == 0) return;
 
-        fn pinWorker(self: *Self, index: usize) void {
-            if (!self.options.pin_workers) return;
-            if (self.pinned_cpus.len == 0) return;
-            affinity.pinCurrentThread(self.pinned_cpus[index]);
+            const placement = &self.placements[index];
+            placement.* = .{};
+            if (self.pinned_cpus.len != 0) {
+                const cpu = self.pinned_cpus[index];
+                placement.requested_cpu = cpu;
+                if (affinity.pinCurrentThread(cpu)) placement.pinned_cpu = cpu;
+            }
+            placement.requested_numa_node = self.options.numa_node orelse
+                (if (self.options.auto_numa) affinity.currentNumaNode() else null);
+            if (placement.requested_numa_node) |node| {
+                if (affinity.applyNumaPreferred(node)) placement.preferred_numa_node = node;
+            }
         }
 
         const heartbeatWorker = @import("heartbeat.zig").Heartbeat(Self).run;
 
         fn backgroundWorker(self: *Self, w: *Worker(Ctx)) void {
-            self.pinWorker(w.index);
-            self.applyNumaPolicy();
+            self.placeWorker(w.index);
             self.workers_ready.post(self.io);
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -590,6 +622,8 @@ test "zero worker caller accounting preserves serial fallback" {
         .max_callers = 1,
     });
     defer pool.deinit();
+    try std.testing.expect(pool.claimCaller() == null);
+    try std.testing.expect(pool.claimFlatCaller() == null);
     try pool.start();
     try std.testing.expect(pool.heartbeat_thread == null);
     for (0..10) |_| {
@@ -741,7 +775,7 @@ test "pool: start and stop without workers" {
 }
 
 test "pool pins workers when requested" {
-    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime builtin.os.tag != .linux or !supports_background_threads) return error.SkipZigTest;
     const io = std.testing.io;
     var pool = try Pool(void).init(std.testing.allocator, io, .{
         .workers = 2,
@@ -752,12 +786,18 @@ test "pool pins workers when requested" {
     });
     defer pool.deinit();
     try pool.start();
-    try std.testing.expectEqual(@as(usize, if (builtin.single_threaded) 0 else @min(2, pool.pinned_cpus.len)), pool.spawned_background);
+    try std.testing.expectEqual(@min(2, pool.pinned_cpus.len), pool.spawned_background);
     try std.testing.expect(pool.pinned_cpus.len > 0);
+    for (0..pool.spawned_background) |index| {
+        const placement = pool.workerPlacement(index).?;
+        try std.testing.expectEqual(@as(?u32, pool.pinned_cpus[index]), placement.requested_cpu);
+        if (placement.pinned_cpu) |cpu| try std.testing.expectEqual(pool.pinned_cpus[index], cpu);
+    }
+    try std.testing.expect(pool.workerPlacement(pool.spawned_background) == null);
 }
 
 test "pool accepts performance-core and SMT placement policies" {
-    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime builtin.os.tag != .linux or !supports_background_threads) return error.SkipZigTest;
     var pool = try Pool(void).init(std.testing.allocator, std.testing.io, .{
         .workers = 2,
         .max_workers = 2,
@@ -777,7 +817,7 @@ test "pool accepts performance-core and SMT placement policies" {
 }
 
 test "affinity: pinned worker counts fit selected CPUs before startup" {
-    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime builtin.os.tag != .linux or !supports_background_threads) return error.SkipZigTest;
     var automatic = try Pool(void).init(std.testing.allocator, std.testing.io, .{ .pin_workers = true });
     defer automatic.deinit();
     try std.testing.expect(automatic.pinned_cpus.len > 0);
@@ -807,6 +847,10 @@ test "pool applies a preferred numa node" {
     defer pool.deinit();
     try pool.start();
     try std.testing.expectEqual(@as(usize, if (builtin.single_threaded) 0 else 1), pool.spawned_background);
+    if (pool.workerPlacement(0)) |placement| {
+        try std.testing.expectEqual(@as(?u16, 0), placement.requested_numa_node);
+        if (placement.preferred_numa_node) |node| try std.testing.expectEqual(@as(u16, 0), node);
+    }
 }
 
 test "pool applies automatic numa policy" {

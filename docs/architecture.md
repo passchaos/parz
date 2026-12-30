@@ -164,14 +164,15 @@ See [the owner-tail validation report](validation/2026-11-07-owner-tail/README.m
 
 ## Caller slots and worker lifecycle
 
-- Background workers are registered during `start`. Caller threads claim one of
-  a fixed number of caller slots; a caller with no slot runs the serial
-  fallback instead.
+- Call `start` at the pool's final address and publish it to other threads
+  after startup returns. Caller threads then claim one of a fixed number of
+  slots. Flat calls with no slot, including before `start`, use a temporary
+  serial lane.
 - The caller executes its own flat lane immediately before waiting for
   background lanes.
-- Caller slots are claimed and released with atomic compare/exchange in the
-  default mode, so a flat call does not take the pool mutex. Parking demand
-  signaling is the only claim path that locks.
+- Caller slot claim and release use atomics in the default mode. Parking
+  demand takes the pool mutex on a recursive claim. Flat dispatch takes the
+  mutex when it publishes futures through `kickstart`.
 - `Pool.parallelWorkerCount()` is `spawned_background + 1` and is the lane
   budget used by flat planning.
 - `deinit` requires all caller slots released and no active flat call.
@@ -185,7 +186,7 @@ Out-of-line execution needs a small state object to carry the completion event.
 
 - work is not handed to another lane;
 - it stays local;
-- `join` returns `false` and the caller executes it.
+- `join` returns `null` or `tryJoin` returns `false`, and the caller executes it.
 
 This keeps the fallback total without allocating in the hot path. The free
 list has its own spinlock: joins push completed states without taking the pool
@@ -197,17 +198,14 @@ worker.
 A flat call (`parallelFor`, `parallelForRange`, folds) does the following:
 
 1. Return immediately for empty input.
-2. Decide whether to run serially (item threshold, optional estimated-work
-   guard, or fewer planned chunks than lanes). Pool calls construct a temporary
-   context; explicit Worker calls borrow that lane's existing context.
+2. Plan balanced chunks and cap usable lanes by grain, the lane budget and
+   the estimated work. Under the item or work floor, or with one useful lane,
+   use the direct serial path unless chunked execution was requested explicitly.
 3. Use the supplied worker or claim a caller slot. If none is available, run
    the serial path. Borrowed workers are never released by the flat call.
-4. Plan balanced contiguous chunks and lanes. When `estimated_item_ns` is
-   nonzero, `min_parallel_lane_ns` (20 us default) caps lanes by useful work so
-   cheap calls do not wake lanes that cannot stay busy.
-5. Dispatch one future per lane, then join every lane before ordered
+4. Dispatch one future per lane, then join every lane before ordered
    reduction.
-6. Check cancellation before successful completion.
+5. Check cancellation before successful completion.
 
 Dispatch storage uses a 4 KiB stack fallback buffer. Larger calls first try a
 pool-owned scratch object (`dispatch_scratch_count` x `dispatch_scratch_bytes`,
@@ -323,7 +321,7 @@ rejected:
   arenas.
 - `deinit` requires all caller slots to be released and no flat-parallel call
   to be active.
-- `Options.prefer_performance_cores` orders pinned CPUs by sysfs
-  `cpu_capacity` on hybrid CPUs; `Options.use_smt_siblings` appends siblings
-  after every physical core has one logical CPU. Both are best effort and keep
-  the original order when sysfs data is unavailable.
+- `Options.prefer_performance_cores` orders CPUs within each tier by scheduler
+  capacity or reported maximum frequency. `Options.use_smt_siblings` appends
+  siblings after every physical core has one logical CPU. `Pool.workerPlacement`
+  reports the requested and applied CPU and NUMA settings at startup.

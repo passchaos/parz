@@ -32,9 +32,9 @@ pub const Options = struct {
     schedule: Schedule = .dynamic,
     /// Per-call lane cap, including the caller. 0 uses all available lanes.
     max_workers: usize = 0,
-    /// Run serially below this item count. A flat call with fewer items than
-    /// this is almost always dominated by caller-slot setup, future
-    /// allocation, and worker wake-up cost. Set to 0 to force parallelism.
+    /// Run serially below this item count. Zero selects chunked execution
+    /// regardless of the item and work thresholds. Available lanes and
+    /// the per-lane work floor still bound concurrent execution.
     serial_threshold: usize = 4096,
     /// Optional cooperative cancellation token. Nonempty calls check chunk
     /// entry/exit and successful completion; index loops also check every
@@ -42,16 +42,19 @@ pub const Options = struct {
     cancel: ?*CancelToken = null,
     /// Estimated useful nanoseconds per item. Zero leaves existing item-count
     /// planning unchanged; a nonzero estimate adds a minimum-work guard and
-    /// caps lanes by useful work per lane. serial_threshold=0 still explicitly
-    /// forces dispatch.
+    /// caps lanes by useful work per lane. An explicit total takes precedence.
     estimated_item_ns: usize = 0,
+    /// Estimated serial duration of the whole call, for costs below one
+    /// nanosecond per item or callbacks with varying work. Null uses the
+    /// per-item estimate. Zero denotes a call with negligible work.
+    estimated_work_ns: ?usize = null,
     min_parallel_ns: usize = 50 * std.time.ns_per_us,
-    /// Minimum useful work per lane when `estimated_item_ns` is nonzero.
+    /// Minimum useful work per lane when a work estimate is supplied.
     /// Cheap calls use fewer lanes so they do not pay wake-up cost for lanes
     /// that cannot stay busy. Zero disables the lane cap.
     min_parallel_lane_ns: usize = 20 * std.time.ns_per_us,
     /// Strict caller-owned dispatch buffer. Insufficient capacity returns
-    /// OutOfMemory before callbacks. Nested use gets an independent stack
-    /// fallback; concurrent calls require separate scratch objects.
+    /// OutOfMemory before callbacks. Busy buffers use independent stack,
+    /// pool, or allocator storage.
     scratch: ?*Scratch = null,
 };

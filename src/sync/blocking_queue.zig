@@ -4,7 +4,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 /// Bounded blocking multi-producer/multi-consumer queue. `put` and `get`
-/// wait on `std.Io` conditions; `tryPut`/`tryGet` are non-blocking.
+/// wait on `std.Io` conditions. `tryPut`/`tryGet` acquire the mutex and
+/// return immediately on a full or empty queue, respectively.
 pub fn BlockingQueue(comptime T: type) type {
     return struct {
         const Self = @This();
@@ -52,7 +53,7 @@ pub fn BlockingQueue(comptime T: type) type {
             return true;
         }
 
-        /// Non-blocking partial batch put. The input must not alias queue
+        /// Partial batch put without waiting for space. The input must not alias queue
         /// storage. Returns the accepted prefix and locks only once.
         pub fn tryPutSlice(self: *Self, io: std.Io, values: []const T) usize {
             if (values.len == 0) return 0;
@@ -103,7 +104,7 @@ pub fn BlockingQueue(comptime T: type) type {
             return value;
         }
 
-        /// Non-blocking partial batch get. The unused output suffix is left
+        /// Partial batch get without waiting for values. The unused output suffix is left
         /// untouched. Returns the copied prefix and locks only once.
         pub fn tryGetSlice(self: *Self, io: std.Io, output: []T) usize {
             if (output.len == 0) return 0;

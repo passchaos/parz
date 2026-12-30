@@ -14,9 +14,8 @@ zig build test -Doptimize=ReleaseSafe
 zig test src/root.zig -fsingle-threaded -OReleaseSafe
 zig test src/root.zig -fsanitize-thread -OReleaseSafe
 
-# WASM compile-only check. The std.Io blocking primitives need atomics.
-zig test src/root.zig -target wasm32-wasi -mcpu=generic+atomics \
-    -OReleaseSafe --test-no-exec
+# Ordinary WASI serial tests compile without atomics.
+zig build test-compile -Dtarget=wasm32-wasi -Doptimize=ReleaseSafe
 
 # Cross-target compile checks.
 for target in x86_64-windows-gnu aarch64-macos x86_64-linux-musl; do
@@ -24,13 +23,15 @@ for target in x86_64-windows-gnu aarch64-macos x86_64-linux-musl; do
         -femit-bin="/tmp/parz-cross-$target-test"
 done
 
-# Run all core gates (add --compare for the cross-library gate).
+# Run the Linux core and fixed-CPU gates.
 scripts/check.sh
 scripts/check.sh --compare
 ```
 
 The core gate compiles the unit-test instances for WASM, Windows, macOS, and
-musl Linux, and executes the native single-threaded fallback tests.
+musl Linux, and executes the native single-threaded fallback tests. For a
+WASI executable using parz, set `single_threaded = true` on the executable's
+root module or pass `-fsingle-threaded` when using the compiler directly.
 
 ## Primary benchmarks
 
