@@ -5,6 +5,9 @@ summaries where applicable, and raw logs, patches, or assembly snapshots. The
 reports describe the code state and host at measurement time; re-run the
 benchmarks to verify a claim on another machine.
 
+- [2026-12-31 scoped teams and OpenMP](2026-12-31-openmp/README.md)
+  covers the audit fixes, active and passive wait policies, fixed Linux
+  CPU subsets, macOS QoS, and the Veyra case.
 - [2026-11-18 pacing depth and serial tick](2026-11-18-pacing-depth/README.md):
   local-depth pacing gate, next-tick self-share, zero-lane pacing disable,
   small-tree parity restoration and large-tree gains.

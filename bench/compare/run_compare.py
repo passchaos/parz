@@ -61,10 +61,13 @@ def run(cmd, cwd=ROOT, check=True):
     return result
 
 
-def build(args):
+def build():
     built = {"parz"}
     zig_cmd = ["zig", "build", "bench-compare", "-Doptimize=ReleaseFast"]
     spice_dir = os.environ.get("SPICE_DIR")
+    if spice_dir and not (Path(spice_dir) / "src" / "root.zig").is_file():
+        print("SPICE_DIR does not contain src/root.zig; skipping Spice", file=sys.stderr)
+        spice_dir = None
     if spice_dir:
         zig_cmd.append(f"-Dspice-dir={spice_dir}")
     run(zig_cmd)
@@ -134,7 +137,7 @@ def main():
     if args.lanes < 1:
         parser.error("--lanes must be at least 1")
 
-    built = None if args.no_build else build(args)
+    built = None if args.no_build else build()
     impls = {name: info for name, info in discover_impls().items() if built is None or name in built}
     if "parz" not in impls or not impls["parz"]["path"].exists():
         raise SystemExit("compare-parz was not built; run zig build bench-compare")

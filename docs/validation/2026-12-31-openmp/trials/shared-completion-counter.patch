@@ -1,0 +1,56 @@
+--- a/src/parallel/team.zig
++++ b/src/parallel/team.zig
+@@ -50,6 +50,7 @@
+         ready: std.Io.Event = .unset,
+         background_lanes: usize = 0,
+         epoch: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
++        passive_pending: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+         command: Command = undefined,
+         stopping: bool = false,
+         running: bool = false,
+@@ -89,8 +90,16 @@
+                 // including workers outside a call's smaller lane budget.
+                 const command = self.command;
+                 if (index < command.background_lanes) command.run(task, command.context, index);
+-                completion.store(epoch, .release);
+-                if (self.wait_policy == .passive) io.futexWake(u32, &completion.raw, 1);
++                switch (self.wait_policy) {
++                    .active => completion.store(epoch, .release),
++                    .passive => {
++                        // Chain the releases so the leader's final acquire
++                        // sees every lane's results. Only the last lane wakes it.
++                        if (self.passive_pending.fetchSub(1, .acq_rel) == 1) {
++                            io.futexWake(u32, &self.passive_pending.raw, 1);
++                        }
++                    },
++                }
+                 seen = epoch;
+             }
+         }
+@@ -110,14 +119,25 @@
+             self.running = true;
+             defer self.running = false;
+             self.command = .{ .run = run, .context = context, .background_lanes = lanes - 1 };
++            if (self.wait_policy == .passive) {
++                self.passive_pending.store(@intCast(self.background_lanes), .monotonic);
++            }
+             const epoch = self.publish();
+             run(task, context, lanes - 1);
+
+             const io = self.caller.pool.io;
++            if (self.wait_policy == .passive) {
++                while (true) {
++                    const remaining = self.passive_pending.load(.acquire);
++                    if (remaining == 0) break;
++                    io.futexWaitUncancelable(u32, &self.passive_pending.raw, remaining);
++                }
++                return;
++            }
+             for (self.completions[0..self.background_lanes]) |*slot| {
+                 const completion = &slot.epoch;
+                 const old = completion.load(.acquire);
+-                if (old != epoch) _ = waitForChange(self.wait_policy, io, completion, old);
++                if (old != epoch) _ = waitForChange(.active, io, completion, old);
+             }
+         }
+     };

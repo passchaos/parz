@@ -1,0 +1,85 @@
+--- a/src/parallel/team.zig
++++ b/src/parallel/team.zig
+@@ -42,6 +42,11 @@
+             context: *anyopaque,
+             background_lanes: usize,
+         };
++        const Publication = struct {
++            epoch: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
++            command: Command = undefined,
++            stopping: bool = false,
++        };
+
+         caller: *Worker,
+         wait_policy: WaitPolicy,
+@@ -49,9 +54,7 @@
+         joined: std.atomic.Value(usize) = .init(0),
+         ready: std.Io.Event = .unset,
+         background_lanes: usize = 0,
+-        epoch: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+-        command: Command = undefined,
+-        stopping: bool = false,
++        publication: Publication = .{},
+         running: bool = false,
+         fold_results_in_use: bool = false,
+         completions: [max_lanes]Completion = @splat(.{}),
+@@ -78,38 +81,41 @@
+         fn workerLoop(task: *Task, self: *Self) void {
+             const index = self.joinTeam() orelse return;
+             const io = self.caller.pool.io;
++            const policy = self.wait_policy;
+             if (index + 1 == self.expected) self.ready.set(io);
+             const completion = &self.completions[index].epoch;
++            const publication = &self.publication;
+             var seen: u32 = 0;
+             while (true) {
+-                const epoch = waitForChange(self.wait_policy, io, &self.epoch, seen);
+-                if (self.stopping) return;
++                const epoch = waitForChange(policy, io, &publication.epoch, seen);
++                if (publication.stopping) return;
+
+                 // Every registered worker acknowledges each generation,
+                 // including workers outside a call's smaller lane budget.
+-                const command = self.command;
++                const command = publication.command;
+                 if (index < command.background_lanes) command.run(task, command.context, index);
+                 completion.store(epoch, .release);
+-                if (self.wait_policy == .passive) io.futexWake(u32, &completion.raw, 1);
++                if (policy == .passive) io.futexWake(u32, &completion.raw, 1);
+                 seen = epoch;
+             }
+         }
+
+         fn publish(self: *Self) u32 {
+-            const epoch = self.epoch.load(.monotonic) +% 1;
+-            self.epoch.store(epoch, .release);
++            const word = &self.publication.epoch;
++            const epoch = word.load(.monotonic) +% 1;
++            word.store(epoch, .release);
+             if (self.wait_policy == .passive) {
+-                self.caller.pool.io.futexWake(u32, &self.epoch.raw, @intCast(self.background_lanes));
++                self.caller.pool.io.futexWake(u32, &word.raw, @intCast(self.background_lanes));
+             }
+             return epoch;
+         }
+
+         /// Internal flat dispatch protocol. Call from the team's owner.
+-        pub fn dispatch(self: *Self, task: *Task, context: *anyopaque, lanes: usize, run: Run) void {
++        pub fn dispatch(self: *Self, task: *Task, context: *anyopaque, lanes: usize, comptime run: Run) void {
+             std.debug.assert(!self.running and lanes > 1 and lanes <= self.laneCount());
+             self.running = true;
+             defer self.running = false;
+-            self.command = .{ .run = run, .context = context, .background_lanes = lanes - 1 };
++            self.publication.command = .{ .run = run, .context = context, .background_lanes = lanes - 1 };
+             const epoch = self.publish();
+             run(task, context, lanes - 1);
+
+@@ -196,7 +202,7 @@
+         }
+     }
+     defer {
+-        team.stopping = true;
++        team.publication.stopping = true;
+         if (team.background_lanes != 0) _ = team.publish();
+         for (jobs[0..expected]) |*job| {
+             if (job.job.handler != null) job.joinOrCall(&task, T.workerLoop);

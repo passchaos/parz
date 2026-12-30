@@ -1,0 +1,54 @@
+--- a/src/parallel/team.zig
++++ b/src/parallel/team.zig
+@@ -5,6 +5,7 @@
+
+ const max_lanes = 64;
+ const sealed = @as(usize, 1) << (@bitSizeOf(usize) - 1);
++const futex_waiter: u32 = 1;
+
+ pub const WaitPolicy = enum {
+     /// Release idle CPU time between rounds.
+@@ -89,14 +90,19 @@
+                 // including workers outside a call's smaller lane budget.
+                 const command = self.command;
+                 if (index < command.background_lanes) command.run(task, command.context, index);
+-                completion.store(epoch, .release);
+-                if (self.wait_policy == .passive) io.futexWake(u32, &completion.raw, 1);
++                switch (self.wait_policy) {
++                    .active => completion.store(epoch, .release),
++                    .passive => {
++                        const previous = completion.swap(epoch, .release);
++                        if (previous & futex_waiter != 0) io.futexWake(u32, &completion.raw, 1);
++                    },
++                }
+                 seen = epoch;
+             }
+         }
+
+         fn publish(self: *Self) u32 {
+-            const epoch = self.epoch.load(.monotonic) +% 1;
++            const epoch = self.epoch.load(.monotonic) +% 2;
+             self.epoch.store(epoch, .release);
+             if (self.wait_policy == .passive) {
+                 self.caller.pool.io.futexWake(u32, &self.epoch.raw, @intCast(self.background_lanes));
+@@ -117,7 +123,19 @@
+             for (self.completions[0..self.background_lanes]) |*slot| {
+                 const completion = &slot.epoch;
+                 const old = completion.load(.acquire);
+-                if (old != epoch) _ = waitForChange(self.wait_policy, io, completion, old);
++                if (old == epoch) continue;
++                switch (self.wait_policy) {
++                    .active => _ = waitForChange(.active, io, completion, old),
++                    .passive => {
++                        // Mark a single waiting leader under the previous
++                        // generation. If a worker won the CAS it has
++                        // already published the current generation.
++                        const waiting = old | futex_waiter;
++                        if (completion.cmpxchgStrong(old, waiting, .acquire, .acquire) == null) {
++                            _ = waitForChange(.passive, io, completion, waiting);
++                        }
++                    },
++                }
+             }
+         }
+     };

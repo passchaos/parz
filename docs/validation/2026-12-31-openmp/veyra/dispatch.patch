@@ -1,0 +1,71 @@
+--- a/src/dense/thread_pool.zig
++++ b/src/dense/thread_pool.zig
+@@ -1,5 +1,14 @@
+ const std = @import("std");
+ const parz = @import("parz");
++const builtin = @import("builtin");
++
++pub threadlocal var benchmark_team: ?*parz.Team(void) = null;
++pub threadlocal var benchmark_openmp: bool = false;
++extern fn veyra_openmp_run(lanes: c_int, ctx: *const Job, run: *const fn (*const Job, usize) callconv(.c) void) void;
++
++fn openmpLane(job: *const Job, lane: usize) callconv(.c) void {
++    job.run(lane);
++}
+
+ /// A fixed-size persistent worker pool for row-parallel kernels.
+ ///
+@@ -29,11 +38,11 @@
+         const pool = try allocator.create(ThreadPool);
+         errdefer allocator.destroy(pool);
+
+-        if (worker_count == 1) {
++        if (worker_count == 1 or benchmark_openmp) {
+             pool.* = .{
+                 .allocator = allocator,
+                 .parz_pool = null,
+-                .worker_count = 1,
++                .worker_count = worker_count,
+             };
+             return pool;
+         }
+@@ -49,6 +58,7 @@
+                 .max_workers = worker_count - 1,
+                 .max_callers = 8,
+                 .enable_heartbeat = false,
++                .pin_workers = builtin.os.tag == .linux,
+                 // Blocked BLAS3 lanes keep up to a 4 MiB materialized tile on
+                 // their stack (SYMM/TRMM/SYR2K lane scratch); the GEMM frames
+                 // called on top of it need the extra headroom, so workers get
+@@ -84,6 +94,10 @@
+     /// `active_count` must be in `1..worker_count`.
+     pub fn run(self: *ThreadPool, job: *const Job, active_count: usize) void {
+         std.debug.assert(active_count > 0 and active_count <= self.worker_count);
++        if (benchmark_openmp) {
++            veyra_openmp_run(@intCast(active_count), job, openmpLane);
++            return;
++        }
+         const pool = self.parz_pool orelse {
+             var index: usize = 0;
+             while (index < active_count) : (index += 1) job.run(index);
+@@ -104,12 +118,18 @@
+         // the caller is one of the lanes. Dispatch failures happen before any
+         // callback, so a serial retry only runs when nothing has started.
+         var started = std.atomic.Value(bool).init(false);
+-        parz.parallelFor(pool, Shared{ .job = job, .started = &started }, active_count, .{
++        const shared = Shared{ .job = job, .started = &started };
++        const options = parz.ParallelOptions{
+             .serial_threshold = 0,
+             .chunks_per_worker = 1,
+             .schedule = .static,
+             .max_workers = active_count,
+-        }, Run.one) catch {
++        };
++        const outcome = if (benchmark_team) |team|
++            parz.parallelFor(team, shared, active_count, options, Run.one)
++        else
++            parz.parallelFor(pool, shared, active_count, options, Run.one);
++        outcome catch {
+             if (!started.load(.monotonic)) {
+                 var index: usize = 0;
+                 while (index < active_count) : (index += 1) job.run(index);

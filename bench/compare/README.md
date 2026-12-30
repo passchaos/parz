@@ -97,3 +97,41 @@ taskset -c 0,2,4,6,8,10,12,14 zig-out/bin/compare-parz \
 
 Every measured parz checksum is validated, including samples on either side
 of the reported median.
+
+## Same-kernel OpenMP comparison
+
+`run_flat.py` builds one native C kernel and calls it from ordinary parz
+dispatch, `parz.withTeam`, OpenMP `parallel for`, and a single persistent
+OpenMP region. The two schedulers use identical chunk boundaries and call
+the same kernel on every slice. The persistent OpenMP region keeps static
+spans per lane and uses native worksharing for dynamic schedules.
+
+```sh
+python3 bench/compare/run_flat.py /tmp/parz-active --cpus 2,4,6,8,10,12
+python3 bench/compare/run_flat.py /tmp/parz-passive --cpus 2,4,6,8,10,12 \
+    --binary /tmp/parz-active/flat-compare --wait passive
+```
+
+Set `--lanes` to the length of your Linux CPU list. Successful pinned runs
+verify worker placement and the OpenMP thread count. On macOS, omit
+`--cpus` and build with Clang and an LLVM libomp installation.
+
+```sh
+export PARZ_OPENMP_CC=clang
+export PARZ_OPENMP_CFLAGS='-O3 -mcpu=native -Xclang -fopenmp -I/path/to/libomp/include'
+export PARZ_OPENMP_LDFLAGS='-L/path/to/libomp/lib -lomp -rpath /path/to/libomp/lib'
+python3 bench/compare/run_flat.py /tmp/parz-mac --wait active
+```
+
+Pass `--case` more than once to select rows. Use `--qos-clamp utility` on
+macOS to apply a task-wide QoS clamp to all engines. Measurements on macOS
+use system CPU placement.
+
+The runner verifies every kernel result, alternates the serial and parallel
+paths, and reverses engine order each outer round. It preserves each
+process log and sample in the JSON report. Scope admission is reported
+separately as `startup_ns`. The gap case reports process CPU time and elapsed
+time during a 50 ms inter-call wait under each wait policy. The single-call
+case measures each invocation separately. Hot rows use per-sample batches
+to reduce clock overhead, so their p90 refers to the per-call average of
+each batch.
