@@ -38,7 +38,6 @@ pub fn Pool(comptime Ctx: type) type {
         /// in the default heartbeat mode never takes the pool mutex. Parking
         /// demand signaling still uses it.
         active_callers: std.atomic.Value(usize) = .init(0),
-        has_callers: std.atomic.Value(bool) = .init(false),
         caller_epoch: std.atomic.Value(usize) = .init(0),
         /// True when adaptive pacing can actually wake the heartbeat. Kept as
         /// a plain field so the hot `tick` path skips atomic demand loads when
@@ -332,8 +331,7 @@ pub fn Pool(comptime Ctx: type) type {
         fn claimCallerKind(self: *Self, wants_heartbeat: bool) ?*Worker(Ctx) {
             for (self.caller_storage, 0..) |*w, i| {
                 if (self.caller_busy[i].cmpxchgStrong(false, true, .acq_rel, .monotonic) != null) continue;
-                const previous = self.active_callers.fetchAdd(1, .acq_rel);
-                if (previous == 0) self.has_callers.store(true, .release);
+                _ = self.active_callers.fetchAdd(1, .acq_rel);
                 _ = self.caller_epoch.fetchAdd(1, .release);
                 if (wants_heartbeat and self.options.park_idle_heartbeat and self.options.enable_heartbeat and self.spawned_background != 0) {
                     // Parking demand is the only claim path that needs the mutex.
@@ -391,11 +389,10 @@ pub fn Pool(comptime Ctx: type) type {
             w.shared_head = Job.head();
             w.shared_tail = &w.shared_head;
             if (w.caller_slot) |slot| {
-                if (self.caller_busy[slot].swap(false, .acq_rel)) {
-                    const previous = self.active_callers.fetchSub(1, .acq_rel);
-                    std.debug.assert(previous > 0);
-                    if (previous == 1) self.has_callers.store(false, .release);
-                }
+                std.debug.assert(self.caller_busy[slot].load(.monotonic));
+                const previous = self.active_callers.fetchSub(1, .acq_rel);
+                std.debug.assert(previous > 0);
+                self.caller_busy[slot].store(false, .release);
             }
         }
 
@@ -548,19 +545,6 @@ pub fn Pool(comptime Ctx: type) type {
             self.shareMany(owner, max);
         }
 
-        /// Pool-owned dispatch scratch for high-chunk flat calls. Returns null
-        /// when every object is busy; callers then use the stack/heap path.
-        pub fn acquireDispatchScratch(self: *Self) ?*Scratch {
-            for (self.dispatch_scratch) |*scratch| {
-                if (!scratch.busy.load(.monotonic)) return scratch;
-            }
-            return null;
-        }
-
-        pub fn dispatchScratchBytes(self: *const Self) usize {
-            return self.options.dispatch_scratch_bytes;
-        }
-
         fn applyNumaPolicy(self: *Self) void {
             if (comptime builtin.os.tag != .linux) return;
             const node: u16 = self.options.numa_node orelse
@@ -611,12 +595,40 @@ test "zero worker caller accounting preserves serial fallback" {
     for (0..10) |_| {
         const caller = pool.claimCaller().?;
         try std.testing.expectEqual(@as(usize, 1), pool.active_callers.load(.monotonic));
-        try std.testing.expect(pool.has_callers.load(.acquire));
         try std.testing.expect(pool.claimCaller() == null);
         pool.releaseCaller(caller);
         try std.testing.expectEqual(@as(usize, 0), pool.active_callers.load(.monotonic));
-        try std.testing.expect(!pool.has_callers.load(.acquire));
     }
+}
+
+test "concurrent handoff counts a claimed caller slot exactly once" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const Handoff = struct {
+        pool: *Pool(void),
+        mismatches: std.atomic.Value(usize) = .init(0),
+
+        fn run(self: *@This()) void {
+            for (0..4000) |_| {
+                const caller = while (true) {
+                    if (self.pool.claimCaller()) |worker| break worker;
+                    std.atomic.spinLoopHint();
+                };
+                if (self.pool.active_callers.load(.acquire) != 1) {
+                    _ = self.mismatches.fetchAdd(1, .monotonic);
+                }
+                self.pool.releaseCaller(caller);
+            }
+        }
+    };
+    var pool = try Pool(void).init(std.testing.allocator, std.testing.io, .{ .max_workers = 0, .max_callers = 1 });
+    defer pool.deinit();
+    try pool.start();
+    var handoff = Handoff{ .pool = &pool };
+    const peer = try std.Thread.spawn(.{}, Handoff.run, .{&handoff});
+    handoff.run();
+    peer.join();
+    try std.testing.expectEqual(@as(usize, 0), handoff.mismatches.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), pool.active_callers.load(.acquire));
 }
 
 test "shared ready owners rotate fairly and state exhaustion preserves reclamation" {

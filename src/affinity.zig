@@ -184,23 +184,26 @@ pub fn currentNumaNode() ?u16 {
         0,
     );
     if (@as(isize, @bitCast(rc)) < 0) return null;
-    if (node == std.math.maxInt(u32)) return null;
+    if (node > std.math.maxInt(u16)) return null;
     return @intCast(node);
 }
 
-/// Apply `MPOL_PREFERRED` for `node` to the calling thread. No-op outside
-/// Linux or when the node cannot be represented.
+/// Apply `MPOL_PREFERRED` for `node` to the calling thread on Linux.
 pub fn applyNumaPreferred(node: u16) void {
     if (comptime builtin.os.tag != .linux) return;
-    if (node >= @bitSizeOf(usize)) return;
 
-    var mask: usize = @as(usize, 1) << @intCast(node);
+    const word_bits = @bitSizeOf(usize);
+    var mask: [65536 / word_bits]usize = undefined;
+    const word = node / word_bits;
+    @memset(mask[0..word], 0);
+    mask[word] = @as(usize, 1) << @intCast(node % word_bits);
     const MPOL_PREFERRED: usize = 1;
     _ = std.os.linux.syscall3(
         .set_mempolicy,
         MPOL_PREFERRED,
         @intFromPtr(&mask),
-        @as(usize, node) + 1,
+        // Linux reads maxnode - 1 bits.
+        @as(usize, node) + 2,
     );
 }
 

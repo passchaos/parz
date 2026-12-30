@@ -89,13 +89,28 @@ pub const Semaphore = struct {
 /// The completion counter is atomic so the common `done` path takes no mutex.
 /// Only the last completion locks the wait group to broadcast to sleepers.
 pub const WaitGroup = struct {
+    // Leave a nonzero state between the final subtraction and the last
+    // access to the mutex/condition. Zero is the lifetime barrier for wait.
+    const notifying = @as(usize, 1) << (@bitSizeOf(usize) - 1);
+    const member_mask = notifying - 1;
+
     mutex: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
-    count: std.atomic.Value(usize) = .init(0),
+    state: std.atomic.Value(usize) = .init(0),
 
     pub fn add(self: *WaitGroup, io: std.Io, n: usize) void {
-        _ = io;
-        _ = self.count.fetchAdd(n, .release);
+        if (n == 0) return;
+        var current = self.state.load(.acquire);
+        while (true) {
+            if (current == notifying) {
+                self.waitForPublication(io, false) catch unreachable;
+                current = self.state.load(.acquire);
+                continue;
+            }
+            const members = current & member_mask;
+            std.debug.assert(n <= member_mask - members);
+            current = self.state.cmpxchgWeak(current, notifying | (members + n), .acq_rel, .acquire) orelse return;
+        }
     }
 
     pub inline fn done(self: *WaitGroup, io: std.Io) void {
@@ -104,28 +119,55 @@ pub const WaitGroup = struct {
 
     pub fn doneMany(self: *WaitGroup, io: std.Io, n: usize) void {
         if (n == 0) return;
-        const previous = self.count.fetchSub(n, .acq_rel);
-        std.debug.assert(previous >= n);
-        if (previous != n) return;
+        const previous = self.state.fetchSub(n, .acq_rel);
+        const members = previous & member_mask;
+        std.debug.assert(members >= n);
+        if (members != n) return;
         // The waiter registers on the condition while holding the mutex, so
         // this broadcast cannot be lost between its counter check and sleep.
         self.mutex.lockUncancelable(io);
         self.cond.broadcast(io);
         self.mutex.unlock(io);
+        self.state.store(0, .release);
     }
 
     pub fn wait(self: *WaitGroup, io: std.Io) void {
-        // Common case: every member finished before the waiter arrived.
-        if (self.count.load(.acquire) == 0) return;
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        while (self.count.load(.acquire) != 0) self.cond.waitUncancelable(io, &self.mutex);
+        self.waitInner(io, false) catch unreachable;
     }
 
     pub fn waitCancelable(self: *WaitGroup, io: std.Io) std.Io.Cancelable!void {
-        try self.mutex.lock(io);
-        defer self.mutex.unlock(io);
-        while (self.count.load(.acquire) != 0) try self.cond.wait(io, &self.mutex);
+        try self.waitInner(io, true);
+    }
+
+    fn waitInner(self: *WaitGroup, io: std.Io, comptime cancelable: bool) std.Io.Cancelable!void {
+        while (true) {
+            switch (self.state.load(.acquire)) {
+                0 => return,
+                notifying => try self.waitForPublication(io, cancelable),
+                else => {
+                    if (cancelable) try self.mutex.lock(io) else self.mutex.lockUncancelable(io);
+                    defer self.mutex.unlock(io);
+                    while (self.state.load(.acquire) > notifying) {
+                        if (cancelable) try self.cond.wait(io, &self.mutex) else self.cond.waitUncancelable(io, &self.mutex);
+                    }
+                },
+            }
+        }
+    }
+
+    fn waitForPublication(self: *WaitGroup, io: std.Io, comptime cancelable: bool) std.Io.Cancelable!void {
+        // The usual notification completes before the waiter leaves its lock.
+        // Yield the CPU if the last completer was descheduled before publish.
+        for (0..16) |_| {
+            if (self.state.load(.acquire) != notifying) return;
+            std.atomic.spinLoopHint();
+        }
+        while (self.state.load(.acquire) == notifying) {
+            io.sleep(.fromNanoseconds(1), .awake) catch |err| {
+                if (cancelable) return err;
+                if (!builtin.single_threaded) std.Thread.yield() catch {};
+            };
+        }
     }
 };
 
@@ -273,6 +315,43 @@ test "wait group concurrent last completions keep every waiter awake" {
         for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Worker.run, .{&group});
         group.wait(std.testing.io);
         for (threads) |thread| thread.join();
-        try std.testing.expectEqual(@as(usize, 0), group.count.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), group.state.load(.acquire));
     }
+}
+
+test "wait group publishes completion after its last notification" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const io = std.testing.io;
+    const Finish = struct {
+        fn run(group: *WaitGroup) void {
+            group.done(std.testing.io);
+        }
+    };
+    const group = try std.testing.allocator.create(WaitGroup);
+    var owned = true;
+    defer if (owned) std.testing.allocator.destroy(group);
+    group.* = .{};
+    group.add(io, 1);
+
+    group.mutex.lockUncancelable(io);
+    var locked = true;
+    const thread = std.Thread.spawn(.{}, Finish.run, .{group}) catch |err| {
+        group.mutex.unlock(io);
+        return err;
+    };
+    defer thread.join();
+    defer if (locked) group.mutex.unlock(io);
+
+    // The final member has decremented the count, but cannot notify yet.
+    const start = std.Io.Clock.Timestamp.now(io, .awake);
+    while (group.state.load(.acquire) > WaitGroup.notifying) {
+        if (start.untilNow(io).raw.toNanoseconds() > std.time.ns_per_s) return error.CompletionTimeout;
+        std.atomic.spinLoopHint();
+    }
+    try std.testing.expectEqual(WaitGroup.notifying, group.state.load(.acquire));
+    group.mutex.unlock(io);
+    locked = false;
+    try group.waitCancelable(io);
+    std.testing.allocator.destroy(group);
+    owned = false;
 }

@@ -13,14 +13,61 @@ const ScratchLease = @import("scratch.zig").Lease;
 const ChunkCursor = @import("planning.zig").ChunkCursor;
 const dynamicClaimBatch = @import("planning.zig").dynamicClaimBatch;
 
-// Keep dispatch storage in one bounded buffer, outside the serial fallback frame.
-fn pooledScratch(pool: anytype, scratch: ?*Scratch, payload_bytes: usize) ?*Scratch {
-    if (scratch) |explicit| return explicit;
-    // Small calls keep the exact 4 KiB stack path; the pool is only used when
-    // the stack fallback would overflow.
-    if (payload_bytes <= 4096) return null;
-    if (payload_bytes +| 4096 > pool.dispatchScratchBytes()) return null;
-    return pool.acquireDispatchScratch();
+const stack_bytes = 4096;
+const StaticInput = struct { state: *anyopaque, lane: usize };
+
+const Allocation = struct {
+    size: usize,
+    alignment: usize,
+
+    fn of(comptime T: type, count: usize) Allocation {
+        return .{ .size = count *| @sizeOf(T), .alignment = @alignOf(T) };
+    }
+
+    fn end(self: Allocation, buffer: []const u8, start: usize) usize {
+        if (self.size == 0) return start;
+        const padding = std.mem.alignPointerOffset(buffer.ptr + start, self.alignment) orelse return std.math.maxInt(usize);
+        return start +| padding +| self.size;
+    }
+};
+
+fn fits(buffer: []const u8, results: Allocation, futures: Allocation) bool {
+    // Skip the address-dependent calculation when even worst-case padding fits.
+    const maximum = results.size +| futures.size +| (results.alignment -| 1) +| (futures.alignment -| 1);
+    if (maximum <= buffer.len) return true;
+    const result_end = results.end(buffer, 0);
+    return result_end <= buffer.len and futures.end(buffer, result_end) <= buffer.len;
+}
+
+fn acquireStorage(
+    pool: anytype,
+    scratch: ?*Scratch,
+    comptime Result: type,
+    chunks: usize,
+    lanes: usize,
+    schedule: Schedule,
+    fallback: *std.heap.StackFallbackAllocator(stack_bytes),
+) ScratchLease {
+    // An acquired explicit buffer is strict. A busy explicit buffer uses
+    // the same stack, pool, and allocator order as an implicit buffer.
+    if (scratch) |explicit| {
+        if (ScratchLease.tryAcquire(explicit)) |lease| return lease;
+    }
+    const P = @TypeOf(pool.*);
+    const lane_count = @min(lanes, chunks);
+    const future_count = if (lane_count > 1) lane_count else 0;
+    const results = Allocation.of(Result, chunks);
+    const futures = switch (schedule) {
+        .dynamic => Allocation.of(core.Future(P.Context, *anyopaque, void), future_count),
+        .static => Allocation.of(core.Future(P.Context, StaticInput, void), future_count),
+    };
+    if (!fits(&fallback.buffer, results, futures) and results.size +| futures.size <= pool.options.dispatch_scratch_bytes) {
+        for (pool.dispatch_scratch) |*slot| {
+            if (!fits(slot.buffer.buffer, results, futures)) continue;
+            if (ScratchLease.tryAcquire(slot)) |lease| return lease;
+        }
+    }
+    return .{ .scratch = null, .allocator = fallback.get() };
 }
 
 pub noinline fn dispatchRange(
@@ -35,11 +82,8 @@ pub noinline fn dispatchRange(
     scratch: ?*Scratch,
     comptime exec: anytype,
 ) anyerror!void {
-    const P = @TypeOf(pool.*);
-    const payload_bytes = chunks *| @sizeOf(anyerror!void) +|
-        @min(lanes, chunks) *| @sizeOf(core.Future(P.Context, *anyopaque, void));
-    var fallback = std.heap.stackFallback(4096, pool.allocator);
-    var lease = ScratchLease.init(pooledScratch(pool, scratch, payload_bytes), fallback.get());
+    var fallback = std.heap.stackFallback(stack_bytes, pool.allocator);
+    var lease = acquireStorage(pool, scratch, anyerror!void, chunks, lanes, schedule, &fallback);
     defer lease.deinit();
     const allocator = lease.allocator;
     const results = try allocator.alloc(anyerror!void, chunks);
@@ -63,11 +107,8 @@ pub noinline fn dispatchFold(
     comptime exec: anytype,
     comptime combine: anytype,
 ) anyerror!T {
-    const P = @TypeOf(pool.*);
-    const needed = chunks *| @sizeOf(anyerror!T) +|
-        @min(lanes, chunks) *| @sizeOf(core.Future(P.Context, *anyopaque, void)) +| 4096;
-    var fallback = std.heap.stackFallback(4096, pool.allocator);
-    var lease = ScratchLease.init(pooledScratch(pool, scratch, needed), fallback.get());
+    var fallback = std.heap.stackFallback(stack_bytes, pool.allocator);
+    var lease = acquireStorage(pool, scratch, anyerror!T, chunks, lanes, schedule, &fallback);
     defer lease.deinit();
     const allocator = lease.allocator;
     const results = try allocator.alloc(anyerror!T, chunks);
@@ -95,11 +136,8 @@ pub noinline fn dispatchFoldValue(
     comptime exec: anytype,
     comptime combine: anytype,
 ) anyerror!T {
-    const P = @TypeOf(pool.*);
-    const payload_bytes = chunks *| @sizeOf(T) +|
-        @min(lanes, chunks) *| @sizeOf(core.Future(P.Context, *anyopaque, void));
-    var fallback = std.heap.stackFallback(4096, pool.allocator);
-    var lease = ScratchLease.init(pooledScratch(pool, scratch, payload_bytes), fallback.get());
+    var fallback = std.heap.stackFallback(stack_bytes, pool.allocator);
+    var lease = acquireStorage(pool, scratch, T, chunks, lanes, schedule, &fallback);
     defer lease.deinit();
     const allocator = lease.allocator;
     const results = try allocator.alloc(T, chunks);
@@ -164,7 +202,8 @@ fn runDynamicLanes(
         claim_batch: usize,
         next: std.atomic.Value(usize) = .init(0),
 
-        fn run(t: *Task, self: *@This()) void {
+        fn run(t: *Task, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
             // Keep the common single-chunk claim loop byte-for-byte tight;
             // batching only starts where cursor contention can matter.
             if (self.claim_batch == 1) {
@@ -195,7 +234,7 @@ fn runDynamicLanes(
         .extra = count % results.len,
         .claim_batch = dynamicClaimBatch(results.len),
     };
-    const Fut = core.Future(P.Context, *State, void);
+    const Fut = core.Future(P.Context, *anyopaque, void);
     const futures = try allocator.alloc(Fut, lanes);
     defer allocator.free(futures);
     for (futures) |*future| future.initFork(task, State.run, &state);
@@ -241,10 +280,10 @@ fn runStaticLanes(
             while (index < end) : (index += 1) self.execute(t, index);
         }
     };
-    const LaneInput = struct { state: *State, lane: usize };
     const LaneExec = struct {
-        fn run(t: *Task, input: LaneInput) void {
-            input.state.runLane(t, input.lane);
+        fn run(t: *Task, input: StaticInput) void {
+            const state: *State = @ptrCast(@alignCast(input.state));
+            state.runLane(t, input.lane);
         }
     };
     var state = State{
@@ -254,7 +293,7 @@ fn runStaticLanes(
         .extra = count % results.len,
         .lanes = lanes,
     };
-    const Fut = core.Future(P.Context, LaneInput, void);
+    const Fut = core.Future(P.Context, StaticInput, void);
     const futures = try allocator.alloc(Fut, lanes);
     defer allocator.free(futures);
     for (futures, 0..) |*future, lane| {
@@ -576,17 +615,48 @@ test "pool dispatch scratch reuses storage for high chunk counts" {
     try std.testing.expect(!failing.has_induced_failure);
 }
 
-test "pool dispatch scratch is exclusive and falls back when all objects are busy" {
-    var pool = try core.Pool(void).init(std.testing.allocator, std.testing.io, .{
+test "busy explicit scratch can use another pool slot before the heap" {
+    const Run = struct {
+        fn map(_: *core.Worker(void), _: void, index: usize) u64 {
+            return index;
+        }
+        fn add(a: u64, b: u64) u64 {
+            return a + b;
+        }
+    };
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var pool = try core.Pool(void).init(failing.allocator(), std.testing.io, .{
         .max_workers = 0,
         .max_callers = 1,
-        .dispatch_scratch_count = 1,
-        .dispatch_scratch_bytes = 4096,
+        .dispatch_scratch_count = 2,
+        .dispatch_scratch_bytes = 8192,
     });
     defer pool.deinit();
-    const first = pool.acquireDispatchScratch().?;
-    try std.testing.expect(first.acquire() != null);
-    try std.testing.expect(pool.acquireDispatchScratch() == null);
-    first.release();
-    try std.testing.expect(pool.acquireDispatchScratch() != null);
+    try pool.start();
+    failing.fail_index = failing.alloc_index;
+    var bytes: [1]u8 = undefined;
+    var explicit = Scratch.init(&bytes);
+    _ = explicit.acquire().?;
+    defer explicit.release();
+    const first = &pool.dispatch_scratch[0];
+    _ = first.acquire().?;
+    defer first.release();
+    const options = api.Options{ .serial_threshold = 0, .chunks_per_worker = 1024, .scratch = &explicit };
+    try std.testing.expectEqual(@as(u64, 523776), try api.parallelFoldInfallible(&pool, u64, {}, 1024, options, 0, Run.map, Run.add));
+    try std.testing.expect(!failing.has_induced_failure);
+
+    const second = &pool.dispatch_scratch[1];
+    _ = second.acquire().?;
+    defer second.release();
+    try std.testing.expectError(error.OutOfMemory, api.parallelFoldInfallible(&pool, u64, {}, 1024, options, 0, Run.map, Run.add));
+}
+
+test "dispatch scratch fit accounts for both alignments and zero-sized allocations" {
+    var bytes: [128]u8 align(64) = undefined;
+    const results = Allocation.of(u16, 3);
+    const futures = Allocation.of(u64, 2);
+    try std.testing.expect(fits(bytes[1..24], results, futures));
+    try std.testing.expect(!fits(bytes[1..23], results, futures));
+    try std.testing.expect(fits(bytes[1..8], results, Allocation.of(u64, 0)));
+    try std.testing.expect(!fits(bytes[1..7], results, Allocation.of(u64, 0)));
 }

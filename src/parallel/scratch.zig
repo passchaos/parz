@@ -32,11 +32,9 @@ pub const Lease = struct {
     scratch: ?*Scratch,
     allocator: std.mem.Allocator,
 
-    pub inline fn init(requested: ?*Scratch, fallback: std.mem.Allocator) Lease {
-        if (requested) |scratch| {
-            if (scratch.acquire()) |a| return .{ .scratch = scratch, .allocator = a };
-        }
-        return .{ .scratch = null, .allocator = fallback };
+    pub inline fn tryAcquire(scratch: *Scratch) ?Lease {
+        const allocator = scratch.acquire() orelse return null;
+        return .{ .scratch = scratch, .allocator = allocator };
     }
 
     pub fn deinit(self: *Lease) void {

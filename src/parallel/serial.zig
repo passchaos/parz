@@ -98,7 +98,9 @@ pub fn serialFoldRange(
     try checkCancel(cancel);
     const value = try map_range(worker, shared, .{ .start = 0, .end = count });
     try checkCancel(cancel);
-    return combine(identity, value);
+    const total = combine(identity, value);
+    try checkCancel(cancel);
+    return total;
 }
 
 pub fn serialFoldRangeInfallible(
@@ -118,7 +120,9 @@ pub fn serialFoldRangeInfallible(
     try checkCancel(cancel);
     const value = map_range(worker, shared, .{ .start = 0, .end = count });
     try checkCancel(cancel);
-    return combine(identity, value);
+    const total = combine(identity, value);
+    try checkCancel(cancel);
+    return total;
 }
 
 test "serial fallback worker index matches its context initialization index" {

@@ -139,11 +139,22 @@ test "cancellation from final ordered reduction is observed" {
         defer pool.deinit();
         try pool.start();
         var token = CancelToken{};
-        const options = Options{ .max_chunks = 4, .chunks_per_worker = 4, .serial_threshold = 0, .cancel = &token };
         const identity = Count{ .items = 0, .token = &token };
-        try std.testing.expectError(error.Cancelled, api.parallelFold(&pool, Count, &token, 64, options, identity, Count.fallible, Count.combine));
-        token.reset();
-        try std.testing.expectError(error.Cancelled, api.parallelReduceInfallible(&pool, Count, &token, 64, options, identity, Count.map, Count.combine));
+        for ([_]usize{ 0, 65 }) |threshold| {
+            const options = Options{ .max_chunks = 4, .chunks_per_worker = 4, .serial_threshold = threshold, .cancel = &token };
+            token.reset();
+            try std.testing.expectError(error.Cancelled, api.parallelFold(&pool, Count, &token, 64, options, identity, Count.fallible, Count.combine));
+            token.reset();
+            try std.testing.expectError(error.Cancelled, api.parallelReduceInfallible(&pool, Count, &token, 64, options, identity, Count.map, Count.combine));
+            token.reset();
+            try std.testing.expectError(error.Cancelled, api.parallelFoldRange(&pool, Count, &token, 64, options, identity, Count.rangeFallible, Count.combine));
+            token.reset();
+            try std.testing.expectError(error.Cancelled, api.parallelFoldRangeInfallible(&pool, Count, &token, 64, options, identity, Count.range, Count.combine));
+        }
+
+        const held = pool.claimFlatCaller().?;
+        defer pool.releaseCaller(held);
+        const options = Options{ .serial_threshold = 0, .cancel = &token };
         token.reset();
         try std.testing.expectError(error.Cancelled, api.parallelFoldRange(&pool, Count, &token, 64, options, identity, Count.rangeFallible, Count.combine));
         token.reset();

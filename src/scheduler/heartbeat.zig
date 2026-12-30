@@ -61,7 +61,7 @@ pub fn Heartbeat(comptime P: type) type {
                 // This shortcut is opt-in: repeated cumulative cold-scan comparisons
                 // regressed, so defaults retain the original periodic metadata path.
                 if (self.options.skip_idle_heartbeat_metadata and !self.options.park_idle_heartbeat and
-                    !self.has_callers.load(.acquire) and
+                    self.active_callers.load(.acquire) == 0 and
                     self.idle_workers.load(.monotonic) >= self.spawned_background)
                 {
                     interval = idleInterval(self, interval);

@@ -56,16 +56,19 @@ pub const NumaAllocator = struct {
             .bind, .interleave => if (options.nodes.len == 0) return error.InvalidNodes,
         }
         if (!native and options.require_policy) return error.UnsupportedPlatform;
-        var maxnode: usize = 0;
-        for (options.nodes) |node| maxnode = @max(maxnode, @as(usize, node) + 1);
-        const mask: []usize = if (native and maxnode != 0)
-            try fallback.alloc(usize, (maxnode + @bitSizeOf(usize) - 1) / @bitSizeOf(usize))
+        var mask_bits: usize = 0;
+        for (options.nodes) |node| mask_bits = @max(mask_bits, @as(usize, node) + 1);
+        const mask: []usize = if (native and mask_bits != 0)
+            try fallback.alloc(usize, (mask_bits + @bitSizeOf(usize) - 1) / @bitSizeOf(usize))
         else
             &.{};
         @memset(mask, 0);
         if (native) for (options.nodes) |node| {
             mask[node / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(node % @bitSizeOf(usize));
         };
+        // Linux reads maxnode - 1 bits. The highest requested node must
+        // be inside that bit range, including when it is the only node.
+        const maxnode = if (mask_bits == 0) 0 else mask_bits + 1;
         return .{ .fallback = fallback, .policy = options.policy, .require_policy = options.require_policy, .node_mask = mask, .maxnode = maxnode };
     }
 
@@ -159,10 +162,34 @@ test "numa allocator validates policy node sets and copies wide masks" {
     var numa = try NumaAllocator.init(a, .{ .policy = .interleave, .nodes = &.{ 0, 63, 64, 65535 } });
     defer numa.deinit();
     if (builtin.os.tag == .linux) {
-        try std.testing.expectEqual(@as(usize, 65536), numa.maxnode);
+        try std.testing.expectEqual(@as(usize, 65537), numa.maxnode);
+        try std.testing.expectEqual(65536 / @bitSizeOf(usize), numa.node_mask.len);
         for ([_]u16{ 0, 63, 64, 65535 }) |node| {
             try std.testing.expect(numa.node_mask[node / @bitSizeOf(usize)] & (@as(usize, 1) << @intCast(node % @bitSizeOf(usize))) != 0);
         }
+    }
+}
+
+test "numa VMA policies include the highest requested node" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const node = @import("affinity.zig").currentNumaNode() orelse return error.SkipZigTest;
+    for ([_]Policy{ .preferred, .bind, .interleave }) |policy| {
+        var numa = try NumaAllocator.init(std.testing.allocator, .{ .policy = policy, .nodes = &.{node} });
+        defer numa.deinit();
+        const a = numa.allocator();
+        const memory = try a.alloc(u8, std.heap.pageSize());
+        defer a.free(memory);
+        const stats = numa.stats();
+        if (stats.policy_applied == 0) {
+            if (stats.last_errno == @intFromEnum(std.os.linux.E.PERM) or
+                stats.last_errno == @intFromEnum(std.os.linux.E.ACCES) or
+                stats.last_errno == @intFromEnum(std.os.linux.E.NOSYS)) return error.SkipZigTest;
+            try std.testing.expectEqual(@as(usize, 1), stats.policy_applied);
+        }
+        var mode: c_int = -1;
+        const rc = std.os.linux.syscall5(.get_mempolicy, @intFromPtr(&mode), 0, 0, @intFromPtr(memory.ptr), 2);
+        if (@as(isize, @bitCast(rc)) < 0) return error.SkipZigTest;
+        try std.testing.expectEqual(@as(c_int, @intCast(@intFromEnum(policy))), mode);
     }
 }
 
