@@ -112,6 +112,9 @@ python3 bench/compare/run_flat.py /tmp/parz-passive --cpus 2,4,6,8,10,12 \
     --binary /tmp/parz-active/flat-compare --wait passive
 ```
 
+`--wait adaptive` uses parz's bounded polling and compares it with passive
+OpenMP. The JSON report records both wait settings.
+
 Set `--lanes` to the length of your Linux CPU list. Successful pinned runs
 verify worker placement and the OpenMP thread count. On macOS, omit
 `--cpus` and build with Clang and an LLVM libomp installation.

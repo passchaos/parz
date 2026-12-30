@@ -169,9 +169,12 @@ operation.
 
 `TeamOptions.wait_policy` defaults to `.passive`, which parks idle team workers.
 `.active` polls between rounds and is intended for short bursts with dedicated
-CPU time. A scope retains its admitted workers until exit under either
-policy. Flat-call options still control the per-round lane budget,
-serial fallback, cancellation, and partitioning.
+CPU time. `.adaptive` polls for a bounded interval before parking. When
+workers have parked, the caller can run unclaimed slots on its own worker
+context while they wake up. A scope retains its admitted workers until exit.
+Flat-call options control the per-round lane budget, serial fallback,
+cancellation, and partitioning. A passive two-lane round can use any admitted
+background worker. The static schedule fixes the partition and result order.
 
 ### Dispatch scratch
 

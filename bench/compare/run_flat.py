@@ -51,7 +51,8 @@ def process(binary, output, cpus, lanes, policy, name, engine, trial, qos_clamp=
     kind, count, repetitions, idle_ms, chunks, schedule = CASES[name]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("OMP_", "KMP_", "GOMP_"))}
     if engine.startswith("openmp"):
-        env.update(OMP_DYNAMIC="FALSE", OMP_WAIT_POLICY=policy.upper())
+        omp_policy = "passive" if policy == "adaptive" else policy
+        env.update(OMP_DYNAMIC="FALSE", OMP_WAIT_POLICY=omp_policy.upper())
         if cpus:
             env.update(
                 OMP_PLACES=",".join(f"{{{cpu}}}" for cpu in cpus[-1:] + cpus[:-1]),
@@ -93,7 +94,7 @@ def main():
     parser.add_argument("--qos-clamp", choices=("utility", "background"), help="apply a macOS taskpolicy clamp")
     parser.add_argument("--lanes", type=int, default=6)
     parser.add_argument("--rounds", type=int, default=7)
-    parser.add_argument("--wait", default="active", choices=("active", "passive"))
+    parser.add_argument("--wait", default="active", choices=("active", "passive", "adaptive"))
     parser.add_argument("--case", action="append", choices=CASES)
     parser.add_argument("--engine", action="append", choices=ENGINES)
     args = parser.parse_args()
@@ -120,6 +121,7 @@ def main():
         "lanes": args.lanes,
         "rounds": args.rounds,
         "wait": args.wait,
+        "openmp_wait": "passive" if args.wait == "adaptive" else args.wait,
         "cases": {},
     }
     for case in args.case or CASES:

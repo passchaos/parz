@@ -1,0 +1,5 @@
+--- a/src/parallel/team.zig
++++ b/src/parallel/team.zig
+@@ -18 +18 @@
+-    .aarch64, .aarch64_be => 4096,
++    .aarch64, .aarch64_be => if (builtin.os.tag == .macos) 4096 else 512,

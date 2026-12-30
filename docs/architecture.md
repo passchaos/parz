@@ -244,13 +244,25 @@ deadline passes, the caller seals membership and withdraws unclaimed jobs.
 An admitted lane stays in the scope until its owner finishes the body.
 Pool jobs on other callers can use workers outside the team.
 
-Each flat call publishes its command with a release store to a generation
-counter on the same cache line. Workers acquire that generation, execute
-their assigned ranges or dynamic claims, and release a per-lane completion
-word. The leader acquires all completions before consuming ordered results
-or reusing the command storage. Active teams poll these words. Passive
-teams wait through the pool's I/O backend. The scope joins its futures
-before freeing its caller-stack storage.
+Each flat call publishes a command beside an atomic word carrying its
+generation and participation information. Full-width rounds use each
+worker's admitted index. Narrower rounds wait for only the participating
+slots. A passive two-lane round can wake one waiter and let that worker
+claim the background slot. Wider passive rounds use a broadcast.
+
+Participating workers release a per-slot completion word after running
+their assigned ranges or dynamic claims. The leader acquires those
+completions before consuming ordered results or reusing the command
+storage. Two alternating full-team fences ensure all workers observe a
+fresh generation before the counter wraps, including workers that skipped
+earlier rounds.
+
+Active workers poll between rounds. Passive workers wait through the pool's
+I/O backend. Adaptive workers poll for a bounded interval and mark their
+intent to park in the publication word. The next publisher checks that
+mark while publishing the command and wakes parked workers. In such a
+round the leader can also run slots that a worker has yet to claim. The
+scope joins its futures before freeing its caller-stack storage.
 
 An uncancelled, infallible static fold with one small result per lane can
 write each value beside its completion word. This keeps writes from

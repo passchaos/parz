@@ -1,0 +1,33 @@
+--- a/src/parz_probe.zig
++++ b/src/parz_probe.zig
+@@ -11,0 +12,2 @@
++const IdleTime = extern struct { cpu_ns: u64, wall_ns: u64 };
++extern fn flat_idle(ms: c_uint, idle: *IdleTime) void;
+@@ -26,0 +29,2 @@
++    idle_ms: c_uint,
++    idle_cpu_ns: [rounds]u64 = undefined,
+@@ -80,0 +85,2 @@
++                var idle: IdleTime = undefined;
++                flat_idle(self.idle_ms, &idle);
+@@ -86 +92,6 @@
+-                    if (serial) self.serial_ns[round - 1] = ns else self.parallel_ns[round - 1] = ns;
++                    if (serial) {
++                        self.serial_ns[round - 1] = ns;
++                    } else {
++                        self.parallel_ns[round - 1] = ns;
++                        self.idle_cpu_ns[round - 1] = idle.cpu_ns;
++                    }
+@@ -102,0 +114,5 @@
++    const policy = if (args.next()) |name|
++        std.meta.stringToEnum(parz.TeamWaitPolicy, name) orelse return error.WaitPolicy
++    else
++        .active;
++    const idle_ms = if (args.next()) |ms| try std.fmt.parseInt(c_uint, ms, 10) else 0;
+@@ -152,0 +169 @@
++        .idle_ms = idle_ms,
+@@ -159 +176 @@
+-        try parz.withTeam(caller, .{ .wait_policy = .active, .startup_timeout_ns = 200 * std.time.ns_per_ms }, &trial, Trial.team);
++        try parz.withTeam(caller, .{ .wait_policy = policy, .startup_timeout_ns = 200 * std.time.ns_per_ms }, &trial, Trial.team);
+@@ -164 +181 @@
+-        std.debug.print("sample={d} serial_ns={d} parallel_ns={d}\n", .{ round, serial_ns, parallel_ns });
++        std.debug.print("sample={d} serial_ns={d} parallel_ns={d} idle_cpu_ns={d}\n", .{ round, serial_ns, parallel_ns, trial.idle_cpu_ns[round] });

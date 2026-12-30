@@ -1,0 +1,210 @@
+--- a/src/parallel/team.zig
++++ b/src/parallel/team.zig
+@@ -7,0 +8,7 @@
++const width_mask: u32 = max_lanes - 1;
++const ticket_bit: u32 = max_lanes;
++const generation_step: u32 = 2 * max_lanes;
++const generation_mask: u32 = ~(generation_step - 1);
++const stop_generation: u32 = generation_mask;
++const second_fence: u32 = stop_generation - generation_step;
++const first_fence: u32 = second_fence - generation_step;
+@@ -43 +49,0 @@
+-            background_lanes: usize,
+@@ -47 +53 @@
+-            epoch: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
++            token: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+@@ -49 +54,0 @@
+-            stopping: bool = false,
+@@ -58,0 +64,2 @@
++        generation: u32 = 0,
++        next_fence: u32 = first_fence,
+@@ -85 +91,0 @@
+-            const policy = self.wait_policy;
+@@ -87,2 +93,7 @@
+-            const completion = &self.completions[index].epoch;
+-            const publication = &self.publication;
++            switch (self.wait_policy) {
++                inline else => |policy| self.runRounds(task, index, io, policy),
++            }
++        }
++
++        fn runRounds(self: *Self, task: *Task, index: usize, io: std.Io, comptime policy: WaitPolicy) void {
++            const word = &self.publication.token;
+@@ -91,2 +102,5 @@
+-                const epoch = waitForChange(policy, io, &publication.epoch, seen);
+-                if (publication.stopping) return;
++                var token = word.load(.acquire);
++                while (token & generation_mask == seen) {
++                    if (policy == .passive) io.futexWaitUncancelable(u32, &word.raw, token) else std.atomic.spinLoopHint();
++                    token = word.load(.acquire);
++                }
+@@ -94,7 +108,24 @@
+-                // Every registered worker acknowledges each generation,
+-                // including workers outside a call's smaller lane budget.
+-                const command = publication.command;
+-                if (index < command.background_lanes) command.run(task, command.context, index);
+-                completion.store(epoch, .release);
+-                if (policy == .passive) io.futexWake(u32, &completion.raw, 1);
+-                seen = epoch;
++                const generation = token & generation_mask;
++                const tag = token & ~generation_mask;
++                var lane = index;
++                if (tag != 0) {
++                    if (generation == stop_generation) return;
++                    if (generation >= first_fence) {
++                        seen = generation;
++                        self.complete(io, index, generation, policy);
++                        continue;
++                    }
++                    if (policy == .passive and tag == ticket_bit | 1) {
++                        // Any one waiter can run a two-lane round. Claim the
++                        // sole ticket before accessing the command.
++                        if (word.cmpxchgWeak(token, token - 1, .acquire, .monotonic) != null) continue;
++                        lane = 0;
++                    } else if (tag == ticket_bit or index >= tag) {
++                        seen = generation;
++                        continue;
++                    }
++                }
++                seen = generation;
++                const command = self.publication.command;
++                command.run(task, command.context, lane);
++                self.complete(io, lane, generation, policy);
+@@ -104,4 +135,9 @@
+-        fn publish(self: *Self) u32 {
+-            const word = &self.publication.epoch;
+-            const epoch = word.load(.monotonic) +% 1;
+-            word.store(epoch, .release);
++        inline fn complete(self: *Self, io: std.Io, lane: usize, generation: u32, comptime policy: WaitPolicy) void {
++            const completion = &self.completions[lane].epoch;
++            completion.store(generation, .release);
++            if (policy == .passive) io.futexWake(u32, &completion.raw, 1);
++        }
++
++        fn publish(self: *Self, token: u32, background: usize) void {
++            const word = &self.publication.token;
++            word.store(token, .release);
+@@ -109 +145 @@
+-                self.caller.pool.io.futexWake(u32, &word.raw, @intCast(self.background_lanes));
++                self.caller.pool.io.futexWake(u32, &word.raw, @intCast(background));
+@@ -111 +146,0 @@
+-            return epoch;
+@@ -113,0 +149,32 @@
++        fn awaitCompletion(self: *Self, generation: u32, background: usize) void {
++            const io = self.caller.pool.io;
++            for (self.completions[0..background]) |*slot| {
++                const completion = &slot.epoch;
++                var old = completion.load(.acquire);
++                while (old != generation) {
++                    switch (self.wait_policy) {
++                        .passive => io.futexWaitUncancelable(u32, &completion.raw, old),
++                        .active => std.atomic.spinLoopHint(),
++                    }
++                    old = completion.load(.acquire);
++                }
++            }
++        }
++
++        fn nextGeneration(self: *Self) u32 {
++            var next = self.generation + generation_step;
++            if (next == first_fence) {
++                // Skipped workers may remember an old normal generation.
++                // Every worker must see a distinct fence before generations
++                // can repeat. Fences alternate because inactive slots may
++                // still contain the previous fence's acknowledgment.
++                const fence = self.next_fence;
++                self.publish(fence | ticket_bit, self.background_lanes);
++                self.awaitCompletion(fence, self.background_lanes);
++                self.next_fence = if (fence == first_fence) second_fence else first_fence;
++                next = generation_step;
++            }
++            self.generation = next;
++            return next;
++        }
++
+@@ -119,10 +186,10 @@
+-            self.publication.command = .{ .run = run, .context = context, .background_lanes = lanes - 1 };
+-            const epoch = self.publish();
+-            run(task, context, lanes - 1);
+-
+-            const io = self.caller.pool.io;
+-            for (self.completions[0..self.background_lanes]) |*slot| {
+-                const completion = &slot.epoch;
+-                const old = completion.load(.acquire);
+-                if (old != epoch) _ = waitForChange(self.wait_policy, io, completion, old);
+-            }
++            const generation = self.nextGeneration();
++            const background = lanes - 1;
++            const tag: u32 = if (background == self.background_lanes) 0 else if (self.wait_policy == .passive and background == 1)
++                ticket_bit | 1
++            else
++                @intCast(background);
++            self.publication.command = .{ .run = run, .context = context };
++            self.publish(generation | tag, if (tag == ticket_bit | 1) 1 else self.background_lanes);
++            run(task, context, background);
++            self.awaitCompletion(generation, background);
+@@ -133,11 +199,0 @@
+-fn waitForChange(policy: WaitPolicy, io: std.Io, word: *const std.atomic.Value(u32), seen: u32) u32 {
+-    while (true) {
+-        const epoch = word.load(.acquire);
+-        if (epoch != seen) return epoch;
+-        switch (policy) {
+-            .passive => io.futexWaitUncancelable(u32, &word.raw, seen),
+-            .active => std.atomic.spinLoopHint(),
+-        }
+-    }
+-}
+-
+@@ -208,2 +264 @@
+-        team.publication.stopping = true;
+-        if (team.background_lanes != 0) _ = team.publish();
++        if (team.background_lanes != 0) team.publish(stop_generation | ticket_bit, team.background_lanes);
+@@ -272,0 +328,48 @@
++test "scoped team drains skipped lanes before reusing generations" {
++    const api = @import("../parallel.zig");
++    const Check = struct {
++        fn map(_: *core.Worker(void), _: void, index: usize) usize {
++            return index;
++        }
++
++        fn add(a: usize, b: usize) usize {
++            return a + b;
++        }
++
++        fn fold(team: *Team(void), max_workers: usize) !void {
++            const value = try api.parallelFoldInfallible(team, usize, {}, 128, .{
++                .serial_threshold = 0,
++                .max_workers = max_workers,
++                .schedule = .static,
++                .chunks_per_worker = 1,
++            }, 0, map, add);
++            try std.testing.expectEqual(@as(usize, 8128), value);
++        }
++
++        fn run(team: *Team(void), _: void) anyerror!void {
++            try std.testing.expectEqual(@as(usize, 4), team.laneCount());
++            for (0..4) |cycle| {
++                team.generation = first_fence - 2 * generation_step;
++                try fold(team, 2);
++                try fold(team, 2);
++                try std.testing.expectEqual(generation_step, team.generation);
++                const fence = if (cycle % 2 == 0) first_fence else second_fence;
++                for (team.completions[1..team.background_lanes]) |*slot| {
++                    try std.testing.expectEqual(fence, slot.epoch.load(.acquire));
++                }
++            }
++            try fold(team, 4);
++        }
++    };
++
++    var pool = try core.Pool(void).init(std.testing.allocator, std.testing.io, .{ .workers = 3, .max_workers = 3 });
++    defer pool.deinit();
++    try pool.start();
++    if (pool.parallelWorkerCount() != 4) return error.SkipZigTest;
++    const caller = pool.claimFlatCaller().?;
++    defer pool.releaseCaller(caller);
++    for ([_]WaitPolicy{ .passive, .active }) |policy| {
++        try withTeam(caller, .{ .wait_policy = policy, .startup_timeout_ns = std.time.ns_per_s }, {}, Check.run);
++    }
++}
++

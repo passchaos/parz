@@ -5,6 +5,8 @@ summaries where applicable, and raw logs, patches, or assembly snapshots. The
 reports describe the code state and host at measurement time; re-run the
 benchmarks to verify a claim on another machine.
 
+- Busy admission, narrow rounds, adaptive wait, and real Veyra workloads
+  on three devices. [2026-12-31 scoped dispatch latency](2026-12-31-team-latency/README.md)
 - [2026-12-31 scoped teams and OpenMP](2026-12-31-openmp/README.md)
   covers the audit fixes, active and passive wait policies, fixed Linux
   CPU subsets, macOS QoS, and the Veyra case.

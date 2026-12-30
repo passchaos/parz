@@ -171,9 +171,12 @@ FIFO order and checksum.
 ## Cross-library comparison
 
 Run `bench/compare/run_flat.py` for the same-kernel OpenMP comparison. It
-exercises regular pool dispatch and scoped teams with both wait policies,
-and records single-call tails, team admission cost, and CPU time during
+exercises regular pool dispatch and scoped teams with active, passive, or
+adaptive waiting. It records single-call tails, team admission cost, and CPU time during
 inter-call gaps. [Build and measurement instructions](../bench/compare/README.md#same-kernel-openmp-comparison)
+
+The scoped dispatch measurements include busy admission, narrow rounds, and
+idle-gap CPU time on three devices. [Measurements and raw samples](validation/2026-12-31-team-latency/README.md)
 
 The comparison harness needs a spice checkout, Cargo, and GCC/OpenMP:
 

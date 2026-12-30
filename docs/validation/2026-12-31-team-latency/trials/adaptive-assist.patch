@@ -1,0 +1,168 @@
+--- a/src/parallel/team.zig
++++ b/src/parallel/team.zig
+@@ -3,0 +4 @@
++const builtin = @import("builtin");
+@@ -10 +11,2 @@
+-const generation_step: u32 = 2 * max_lanes;
++const parked_bit: u32 = 2 * max_lanes;
++const generation_step: u32 = 4 * max_lanes;
+@@ -14,0 +17,4 @@
++const adaptive_spins: usize = switch (builtin.cpu.arch) {
++    .aarch64, .aarch64_be => 4096,
++    else => 512,
++};
+@@ -20,0 +27,2 @@
++    /// Poll briefly between rounds and park if the caller stays idle.
++    adaptive,
+@@ -102,5 +110 @@
+-                var token = word.load(.acquire);
+-                while (token & generation_mask == seen) {
+-                    if (policy == .passive) io.futexWaitUncancelable(u32, &word.raw, token) else std.atomic.spinLoopHint();
+-                    token = word.load(.acquire);
+-                }
++                const token = waitForRound(word, seen, io, policy);
+@@ -109 +113 @@
+-                const tag = token & ~generation_mask;
++                const tag = token & (ticket_bit | width_mask);
+@@ -115 +119 @@
+-                        self.complete(io, index, generation, policy);
++                        self.complete(io, index, generation, policy == .passive);
+@@ -118,3 +122,3 @@
+-                    if (policy == .passive and tag == ticket_bit | 1) {
+-                        // Any one waiter can run a two-lane round. Claim the
+-                        // sole ticket before accessing the command.
++                    if (tag > ticket_bit) {
++                        // A task for an unclaimed logical slot can run on
++                        // whichever worker reaches it first.
+@@ -122 +126 @@
+-                        lane = 0;
++                        lane = (tag & width_mask) - 1;
+@@ -131 +135 @@
+-                self.complete(io, lane, generation, policy);
++                self.complete(io, lane, generation, policy == .passive or (policy == .adaptive and tag > ticket_bit));
+@@ -135 +139,24 @@
+-        inline fn complete(self: *Self, io: std.Io, lane: usize, generation: u32, comptime policy: WaitPolicy) void {
++        inline fn waitForRound(word: *std.atomic.Value(u32), seen: u32, io: std.Io, comptime policy: WaitPolicy) u32 {
++            var spins = adaptive_spins;
++            var token = word.load(.acquire);
++            while (token & generation_mask == seen) {
++                switch (policy) {
++                    .passive => io.futexWaitUncancelable(u32, &word.raw, token),
++                    .active => std.atomic.spinLoopHint(),
++                    .adaptive => {
++                        if (spins != 0) {
++                            spins -= 1;
++                            std.atomic.spinLoopHint();
++                        } else if (token & parked_bit != 0) {
++                            io.futexWaitUncancelable(u32, &word.raw, token);
++                        } else if (word.cmpxchgWeak(token, token | parked_bit, .monotonic, .monotonic) == null) {
++                            io.futexWaitUncancelable(u32, &word.raw, token | parked_bit);
++                        }
++                    },
++                }
++                token = word.load(.acquire);
++            }
++            return token;
++        }
++
++        inline fn complete(self: *Self, io: std.Io, lane: usize, generation: u32, wake: bool) void {
+@@ -138 +165 @@
+-            if (policy == .passive) io.futexWake(u32, &completion.raw, 1);
++            if (wake) io.futexWake(u32, &completion.raw, 1);
+@@ -141 +168 @@
+-        fn publish(self: *Self, token: u32, background: usize) void {
++        fn publish(self: *Self, token: u32, wake_limit: usize, adaptive_width: usize) bool {
+@@ -142,0 +170,18 @@
++            if (self.wait_policy == .adaptive) {
++                var old = word.load(.monotonic);
++                while (true) {
++                    const parked = old & parked_bit != 0;
++                    const use_tickets = parked and adaptive_width != 0;
++                    const next = if (use_tickets)
++                        (token & generation_mask) | ticket_bit | @as(u32, @intCast(adaptive_width))
++                    else
++                        token;
++                    // Marking the wait and publishing the command use the
++                    // same word. Either the publisher wakes that worker or
++                    // the worker sees the new generation before it sleeps.
++                    old = word.cmpxchgWeak(old, next, .release, .monotonic) orelse {
++                        if (parked) self.caller.pool.io.futexWake(u32, &word.raw, @intCast(self.background_lanes));
++                        return use_tickets;
++                    };
++                }
++            }
+@@ -145 +190 @@
+-                self.caller.pool.io.futexWake(u32, &word.raw, @intCast(background));
++                self.caller.pool.io.futexWake(u32, &word.raw, @intCast(wake_limit));
+@@ -146,0 +192 @@
++            return false;
+@@ -149 +195 @@
+-        fn awaitCompletion(self: *Self, generation: u32, background: usize) void {
++        fn awaitCompletion(self: *Self, generation: u32, background: usize, passive: bool) void {
+@@ -155,4 +201 @@
+-                    switch (self.wait_policy) {
+-                        .passive => io.futexWaitUncancelable(u32, &completion.raw, old),
+-                        .active => std.atomic.spinLoopHint(),
+-                    }
++                    if (passive) io.futexWaitUncancelable(u32, &completion.raw, old) else std.atomic.spinLoopHint();
+@@ -172,2 +215,2 @@
+-                self.publish(fence | ticket_bit, self.background_lanes);
+-                self.awaitCompletion(fence, self.background_lanes);
++                _ = self.publish(fence | ticket_bit, self.background_lanes, 0);
++                self.awaitCompletion(fence, self.background_lanes, self.wait_policy == .passive);
+@@ -193 +236 @@
+-            self.publish(generation | tag, if (tag == ticket_bit | 1) 1 else self.background_lanes);
++            const assist = self.publish(generation | tag, if (tag == ticket_bit | 1) 1 else self.background_lanes, background);
+@@ -195 +238,16 @@
+-            self.awaitCompletion(generation, background);
++            if (assist) {
++                // A worker delayed by wake-up or descheduling hasn't claimed
++                // its slot yet. Run available slots on the owner's context.
++                const word = &self.publication.token;
++                var token = word.load(.monotonic);
++                while (token & width_mask != 0) {
++                    token = word.cmpxchgWeak(token, token - 1, .monotonic, .monotonic) orelse {
++                        const lane = (token & width_mask) - 1;
++                        run(task, context, lane);
++                        self.completions[lane].epoch.store(generation, .release);
++                        token = word.load(.monotonic);
++                        continue;
++                    };
++                }
++            }
++            self.awaitCompletion(generation, background, assist or self.wait_policy == .passive);
+@@ -264 +322 @@
+-        if (team.background_lanes != 0) team.publish(stop_generation | ticket_bit, team.background_lanes);
++        if (team.background_lanes != 0) _ = team.publish(stop_generation | ticket_bit, team.background_lanes, 0);
+@@ -319 +377 @@
+-        for ([_]WaitPolicy{ .passive, .active }) |policy| {
++        for ([_]WaitPolicy{ .passive, .active, .adaptive }) |policy| {
+@@ -371 +429 @@
+-    for ([_]WaitPolicy{ .passive, .active }) |policy| {
++    for ([_]WaitPolicy{ .passive, .active, .adaptive }) |policy| {
+@@ -375,0 +434,25 @@
++test "scoped adaptive dispatch runs each unclaimed slot once on the caller" {
++    const Check = struct {
++        caller: *core.Worker(void),
++        lanes: [4]usize = @splat(0),
++
++        fn run(task: *core.Task(void), context: *anyopaque, lane: usize) void {
++            const self: *@This() = @ptrCast(@alignCast(context));
++            std.debug.assert(task.worker == self.caller);
++            self.lanes[lane] += 1;
++        }
++    };
++    var pool = try core.Pool(void).init(std.testing.allocator, std.testing.io, .{ .max_workers = 0 });
++    defer pool.deinit();
++    try pool.start();
++    const caller = pool.claimFlatCaller().?;
++    defer pool.releaseCaller(caller);
++    var task = caller.beginFlat();
++    var team = Team(void){ .caller = caller, .background_lanes = 3, .wait_policy = .adaptive };
++    // Model a parked team whose workers haven't returned from the wake yet.
++    team.publication.token.store(parked_bit, .monotonic);
++    var check = Check{ .caller = caller };
++    team.dispatch(&task, &check, 4, Check.run);
++    try std.testing.expectEqual(@as([4]usize, @splat(1)), check.lanes);
++}
++

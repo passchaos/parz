@@ -1,0 +1,217 @@
+--- a/src/scheduler/pool.zig
++++ b/src/scheduler/pool.zig
+@@ -81,0 +82,2 @@
++        /// Protected by execute_free_lock, like the list head.
++        execute_free_count: usize,
+@@ -90,0 +93,2 @@
++        /// Jobs already offered to background lanes, under the pool mutex.
++        shared_jobs: usize = 0,
+@@ -208,0 +213 @@
++                .execute_free_count = execute_states.len,
+@@ -447,2 +452,7 @@
+-            if (self.is_stopping.load(.monotonic) or !owner.active.load(.monotonic)) return;
+-            if (@atomicLoad(?*anyopaque, &owner.shared_head.next_or_null, .acquire) != null) return;
++            const shared = self.shareManyLocked(owner, max);
++            self.wakeSharedLocked(shared, self.idle_workers.load(.monotonic));
++        }
++
++        inline fn shareManyLocked(self: *Self, owner: *Worker(Ctx), max: usize) usize {
++            if (self.is_stopping.load(.monotonic) or !owner.active.load(.monotonic)) return 0;
++            if (@atomicLoad(?*anyopaque, &owner.shared_head.next_or_null, .acquire) != null) return 0;
+@@ -456 +466,6 @@
+-            if (shared != 0) self.ready_owners.push(owner.index);
++            if (shared != 0) {
++                self.ready_owners.push(owner.index);
++                self.shared_jobs += shared;
++            }
++            return shared;
++        }
+@@ -457,0 +473 @@
++        inline fn wakeSharedLocked(self: *Self, shared: usize, idle: usize) void {
+@@ -462 +477,0 @@
+-            const idle = self.idle_workers.load(.monotonic);
+@@ -481,0 +497 @@
++            self.shared_jobs -= 1;
+@@ -523,0 +540 @@
++            self.execute_free_count += 1;
+@@ -534,0 +552 @@
++            self.execute_free_count -= 1;
+@@ -560,0 +579 @@
++            self.shared_jobs -= 1;
+@@ -575,0 +595,21 @@
++        /// Offer team startup jobs against capacity available at publication.
++        /// Initialize the team's target before workers can dequeue those jobs.
++        pub fn kickstartAvailable(self: *Self, owner: *Worker(Ctx), max: usize, published: *usize) void {
++            self.mutex.lockUncancelable(self.io);
++            defer self.mutex.unlock(self.io);
++
++            self.lockExecuteFree();
++            const free = self.execute_free_count;
++            self.unlockExecuteFree();
++
++            const idle = self.idle_workers.load(.monotonic);
++            const held = self.execute_states.len - free;
++            // A joined job has returned its state. Its worker may still be
++            // returning to the scheduler and not yet counted as idle.
++            const workers_available = @max(idle, self.spawned_background -| held);
++            const available = @min(workers_available, free) -| self.shared_jobs;
++            const shared = self.shareManyLocked(owner, @min(max, available));
++            published.* = shared;
++            self.wakeSharedLocked(shared, idle);
++        }
++
+@@ -693,0 +734 @@
++        try std.testing.expectEqual(@as(usize, 6), pool.shared_jobs);
+@@ -719,0 +761,2 @@
++        try std.testing.expectEqual(@as(usize, 0), pool.shared_jobs);
++        try std.testing.expectEqual(states, pool.execute_free_count);
+--- a/src/parallel/team.zig
++++ b/src/parallel/team.zig
+@@ -20,2 +20,2 @@
+-    /// Take the lanes that have entered the team by this deadline. Zero takes
+-    /// the ready lanes immediately after publishing the startup jobs.
++    /// Wait up to this duration for the startup jobs offered to the pool.
++    /// Zero takes the ready lanes immediately after publication.
+@@ -54 +54 @@
+-        expected: usize,
++        expected: usize = 0,
+@@ -170 +170 @@
+-    const expected = if (caller.active.load(.monotonic) and caller.job_head.isTail() and
++    const requested = if (caller.active.load(.monotonic) and caller.job_head.isTail() and
+@@ -175,2 +175,2 @@
+-    var team = T{ .caller = caller, .wait_policy = options.wait_policy, .expected = expected };
+-    if (expected == 0) return body(&team, shared);
++    var team = T{ .caller = caller, .wait_policy = options.wait_policy };
++    if (requested == 0) return body(&team, shared);
+@@ -180 +180 @@
+-    for (jobs[0..expected]) |*job| job.initFork(&task, T.workerLoop, &team);
++    for (jobs[0..requested]) |*job| job.initFork(&task, T.workerLoop, &team);
+@@ -183,2 +183,4 @@
+-    pool.kickstart(caller, expected);
+-    tail.joinOrCall(&task, retain);
++    pool.kickstartAvailable(caller, requested, &team.expected);
++    // Startup futures are internal. Call the local fallbacks directly so a
++    // heartbeat tick cannot offer jobs beyond the admission budget.
++    if (!tail.tryJoin(&task)) retain(&task, {});
+@@ -186 +188 @@
+-    waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns);
++    if (team.expected != 0) waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns);
+@@ -188 +190,7 @@
+-    if (team.background_lanes < expected) {
++    var unoffered = requested;
++    while (unoffered > team.expected) {
++        unoffered -= 1;
++        const job = &jobs[unoffered];
++        if (!job.tryJoin(&task)) T.workerLoop(&task, job.getInput());
++    }
++    if (team.background_lanes < team.expected) {
+@@ -192,10 +200,4 @@
+-        for (jobs[0..expected]) |*job| {
+-            switch (job.job.state()) {
+-                .queued_local => job.joinOrCall(&task, T.workerLoop),
+-                .queued_shared => {
+-                    if (!pool.reclaimShared(caller, &job.job)) continue;
+-                    task.call(void, T.workerLoop, job.getInput());
+-                },
+-                .executing => continue,
+-                .pending => unreachable,
+-            }
++        for (jobs[0..team.expected]) |*job| {
++            if (job.job.state() != .queued_shared) continue;
++            if (!pool.reclaimShared(caller, &job.job)) continue;
++            T.workerLoop(&task, job.getInput());
+@@ -208 +210 @@
+-        for (jobs[0..expected]) |*job| {
++        for (jobs[0..team.expected]) |*job| {
+@@ -295 +297 @@
+-test "scoped team removes unclaimed startup jobs and releases lanes on error" {
++test "scoped team respects busy workers and execute-state capacity" {
+@@ -309 +311,2 @@
+-        lanes: usize,
++        lanes: ?usize,
++        offered: usize,
+@@ -312 +315,2 @@
+-            try std.testing.expectEqual(context.lanes, team.laneCount());
++            if (context.lanes) |lanes| try std.testing.expectEqual(lanes, team.laneCount());
++            try std.testing.expectEqual(context.offered, team.expected);
+@@ -320,13 +324,14 @@
+-    var pool = try core.Pool(void).init(std.testing.allocator, io, .{
+-        .workers = 1,
+-        .max_workers = 1,
+-        .max_callers = 2,
+-        .enable_heartbeat = false,
+-    });
+-    defer pool.deinit();
+-    try pool.start();
+-    if (pool.parallelWorkerCount() != 2) return error.SkipZigTest;
+-    const caller = pool.claimFlatCaller().?;
+-    defer pool.releaseCaller(caller);
+-    const other = pool.claimFlatCaller().?;
+-    defer pool.releaseCaller(other);
++    for ([_]usize{ 1, 2, 8 }) |states| {
++        var pool = try core.Pool(void).init(std.testing.allocator, io, .{
++            .workers = 3,
++            .max_workers = 3,
++            .max_callers = 2,
++            .max_execute_states = states,
++        });
++        defer pool.deinit();
++        try pool.start();
++        if (pool.parallelWorkerCount() != 4) return error.SkipZigTest;
++        const caller = pool.claimFlatCaller().?;
++        defer pool.releaseCaller(caller);
++        const other = pool.claimFlatCaller().?;
++        defer pool.releaseCaller(other);
+@@ -334,12 +339,12 @@
+-    {
+-        var block = Block{};
+-        var task = other.beginFlat();
+-        var blocker: core.Future(void, *Block, void) = undefined;
+-        var tail: core.Future(void, void, void) = undefined;
+-        blocker.initFork(&task, Block.run, &block);
+-        tail.initFork(&task, retain, {});
+-        pool.kickstart(other, 1);
+-        tail.joinOrCall(&task, retain);
+-        defer blocker.joinOrCall(&task, Block.run);
+-        defer block.resume_work.set(io);
+-        block.entered.waitUncancelable(io);
++        {
++            var block = Block{};
++            var task = other.beginFlat();
++            var blocker: core.Future(void, *Block, void) = undefined;
++            var tail: core.Future(void, void, void) = undefined;
++            blocker.initFork(&task, Block.run, &block);
++            tail.initFork(&task, retain, {});
++            pool.kickstart(other, 1);
++            tail.joinOrCall(&task, retain);
++            defer blocker.joinOrCall(&task, Block.run);
++            defer block.resume_work.set(io);
++            block.entered.waitUncancelable(io);
+@@ -347,4 +352,5 @@
+-        try std.testing.expectError(error.Stop, withTeam(caller, .{
+-            .startup_timeout_ns = 100 * std.time.ns_per_us,
+-        }, Check{ .owner = caller, .lanes = 1 }, Check.run));
+-    }
++            const available = @min(2, states - 1);
++            try std.testing.expectError(error.Stop, withTeam(caller, .{
++                .startup_timeout_ns = std.time.ns_per_s,
++            }, Check{ .owner = caller, .lanes = available + 1, .offered = available }, Check.run));
++        }
+@@ -352,5 +358,12 @@
+-    for (0..2) |_| {
+-        try std.testing.expectError(error.Stop, withTeam(caller, .{
+-            .wait_policy = .active,
+-            .startup_timeout_ns = std.time.ns_per_s,
+-        }, Check{ .owner = caller, .lanes = 2 }, Check.run));
++        const available = @min(3, states);
++        for (0..4) |round| {
++            const wait: u64 = if (round % 2 == 0) 0 else std.time.ns_per_s;
++            try std.testing.expectError(error.Stop, withTeam(caller, .{
++                .wait_policy = .active,
++                .startup_timeout_ns = wait,
++            }, Check{
++                .owner = caller,
++                .lanes = if (wait == 0) null else available + 1,
++                .offered = available,
++            }, Check.run));
++        }

@@ -1,0 +1,30 @@
+--- a/flat.zig
++++ b/flat.zig
+@@ -32,0 +33 @@
++    scope_lanes: usize,
+@@ -47 +48 @@
+-        if (team.laneCount() != self.case.lanes) return error.TeamCountMismatch;
++        if (team.laneCount() != self.scope_lanes) return error.TeamCountMismatch;
+@@ -107,0 +109 @@
++    const scope_lanes = if (it.next()) |width| try std.fmt.parseInt(usize, width, 10) else lanes;
+@@ -109 +111 @@
+-    if (lanes == 0 or lanes > 64 or kind > 2 or repetitions == 0 or chunks == 0 or chunks > count)
++    if (lanes == 0 or scope_lanes < lanes or scope_lanes > 64 or kind > 2 or repetitions == 0 or chunks == 0 or chunks > count)
+@@ -129 +131,2 @@
+-        .options = .{ .serial_threshold = 0, .max_chunks = chunks, .chunks_per_worker = chunks_per_lane, .schedule = schedule },
++        .options = .{ .serial_threshold = 0, .max_chunks = chunks, .max_workers = lanes, .chunks_per_worker = chunks_per_lane, .schedule = schedule },
++        .scope_lanes = scope_lanes,
+@@ -136,2 +139,2 @@
+-                .workers = lanes - 1,
+-                .max_workers = lanes - 1,
++                .workers = scope_lanes - 1,
++                .max_workers = scope_lanes - 1,
+@@ -145 +148 @@
+-            if (pool.parallelWorkerCount() != lanes) return error.WorkerCountMismatch;
++            if (pool.parallelWorkerCount() != scope_lanes) return error.WorkerCountMismatch;
+@@ -147 +150 @@
+-                if (pool.pinned_cpus.len < lanes or pool.pinned_cpus[lanes - 1] != caller_cpu)
++                if (pool.pinned_cpus.len < scope_lanes or pool.pinned_cpus[scope_lanes - 1] != caller_cpu)
+@@ -149 +152 @@
+-                for (0..lanes - 1) |i| {
++                for (0..scope_lanes - 1) |i| {

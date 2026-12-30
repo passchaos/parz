@@ -1,16 +1,31 @@
 //! A scoped team for repeated flat dispatch. Each background lane enters the
 //! scope through the ordinary kickstart protocol and keeps its own context.
 const std = @import("std");
+const builtin = @import("builtin");
 const core = @import("../core.zig");
 
 const max_lanes = 64;
 const sealed = @as(usize, 1) << (@bitSizeOf(usize) - 1);
+const width_mask: u32 = max_lanes - 1;
+const ticket_bit: u32 = max_lanes;
+const parked_bit: u32 = 2 * max_lanes;
+const generation_step: u32 = 4 * max_lanes;
+const generation_mask: u32 = ~(generation_step - 1);
+const stop_generation: u32 = generation_mask;
+const second_fence: u32 = stop_generation - generation_step;
+const first_fence: u32 = second_fence - generation_step;
+const adaptive_spins: usize = switch (builtin.cpu.arch) {
+    .aarch64, .aarch64_be => 4096,
+    else => 512,
+};
 
 pub const WaitPolicy = enum {
     /// Release idle CPU time between rounds.
     passive,
     /// Poll between rounds. Use for a short burst on dedicated CPUs.
     active,
+    /// Poll briefly between rounds and park if the caller stays idle.
+    adaptive,
 };
 
 pub const Options = struct {
@@ -40,13 +55,11 @@ pub fn Team(comptime Ctx: type) type {
         const Command = struct {
             run: Run,
             context: *anyopaque,
-            background_lanes: usize,
         };
         const Publication = struct {
             // Keep the command with the word observed by waiting workers.
-            epoch: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+            token: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
             command: Command = undefined,
-            stopping: bool = false,
         };
 
         caller: *Worker,
@@ -56,6 +69,8 @@ pub fn Team(comptime Ctx: type) type {
         ready: std.Io.Event = .unset,
         background_lanes: usize = 0,
         publication: Publication = .{},
+        generation: u32 = 0,
+        next_fence: u32 = first_fence,
         running: bool = false,
         fold_results_in_use: bool = false,
         completions: [max_lanes]Completion = @splat(.{}),
@@ -82,33 +97,128 @@ pub fn Team(comptime Ctx: type) type {
         fn workerLoop(task: *Task, self: *Self) void {
             const index = self.joinTeam() orelse return;
             const io = self.caller.pool.io;
-            const policy = self.wait_policy;
             if (index + 1 == self.expected) self.ready.set(io);
-            const completion = &self.completions[index].epoch;
-            const publication = &self.publication;
-            var seen: u32 = 0;
-            while (true) {
-                const epoch = waitForChange(policy, io, &publication.epoch, seen);
-                if (publication.stopping) return;
-
-                // Every registered worker acknowledges each generation,
-                // including workers outside a call's smaller lane budget.
-                const command = publication.command;
-                if (index < command.background_lanes) command.run(task, command.context, index);
-                completion.store(epoch, .release);
-                if (policy == .passive) io.futexWake(u32, &completion.raw, 1);
-                seen = epoch;
+            switch (self.wait_policy) {
+                inline else => |policy| self.runRounds(task, index, io, policy),
             }
         }
 
-        fn publish(self: *Self) u32 {
-            const word = &self.publication.epoch;
-            const epoch = word.load(.monotonic) +% 1;
-            word.store(epoch, .release);
-            if (self.wait_policy == .passive) {
-                self.caller.pool.io.futexWake(u32, &word.raw, @intCast(self.background_lanes));
+        fn runRounds(self: *Self, task: *Task, index: usize, io: std.Io, comptime policy: WaitPolicy) void {
+            const word = &self.publication.token;
+            var seen: u32 = 0;
+            while (true) {
+                const token = waitForRound(word, seen, io, policy);
+
+                const generation = token & generation_mask;
+                const tag = token & (ticket_bit | width_mask);
+                var lane = index;
+                if (tag != 0) {
+                    if (generation == stop_generation) return;
+                    if (generation >= first_fence) {
+                        seen = generation;
+                        self.complete(io, index, generation, policy == .passive);
+                        continue;
+                    }
+                    if (tag > ticket_bit) {
+                        // A task for an unclaimed logical slot can run on
+                        // whichever worker reaches it first.
+                        if (word.cmpxchgWeak(token, token - 1, .acquire, .monotonic) != null) continue;
+                        lane = (tag & width_mask) - 1;
+                    } else if (tag == ticket_bit or index >= tag) {
+                        seen = generation;
+                        continue;
+                    }
+                }
+                seen = generation;
+                const command = self.publication.command;
+                command.run(task, command.context, lane);
+                self.complete(io, lane, generation, policy == .passive or (policy == .adaptive and tag > ticket_bit));
             }
-            return epoch;
+        }
+
+        inline fn waitForRound(word: *std.atomic.Value(u32), seen: u32, io: std.Io, comptime policy: WaitPolicy) u32 {
+            var spins = adaptive_spins;
+            var token = word.load(.acquire);
+            while (token & generation_mask == seen) {
+                switch (policy) {
+                    .passive => io.futexWaitUncancelable(u32, &word.raw, token),
+                    .active => std.atomic.spinLoopHint(),
+                    .adaptive => {
+                        if (spins != 0) {
+                            spins -= 1;
+                            std.atomic.spinLoopHint();
+                        } else if (token & parked_bit != 0) {
+                            io.futexWaitUncancelable(u32, &word.raw, token);
+                        } else if (word.cmpxchgWeak(token, token | parked_bit, .monotonic, .monotonic) == null) {
+                            io.futexWaitUncancelable(u32, &word.raw, token | parked_bit);
+                        }
+                    },
+                }
+                token = word.load(.acquire);
+            }
+            return token;
+        }
+
+        inline fn complete(self: *Self, io: std.Io, lane: usize, generation: u32, wake: bool) void {
+            const completion = &self.completions[lane].epoch;
+            completion.store(generation, .release);
+            if (wake) io.futexWake(u32, &completion.raw, 1);
+        }
+
+        fn publish(self: *Self, token: u32, wake_limit: usize, adaptive_width: usize) bool {
+            const word = &self.publication.token;
+            if (self.wait_policy == .adaptive) {
+                var old = word.load(.monotonic);
+                while (true) {
+                    const parked = old & parked_bit != 0;
+                    const use_tickets = parked and adaptive_width != 0;
+                    const next = if (use_tickets)
+                        (token & generation_mask) | ticket_bit | @as(u32, @intCast(adaptive_width))
+                    else
+                        token;
+                    // Marking the wait and publishing the command use the
+                    // same word. Either the publisher wakes that worker or
+                    // the worker sees the new generation before it sleeps.
+                    old = word.cmpxchgWeak(old, next, .release, .monotonic) orelse {
+                        if (parked) self.caller.pool.io.futexWake(u32, &word.raw, @intCast(self.background_lanes));
+                        return use_tickets;
+                    };
+                }
+            }
+            word.store(token, .release);
+            if (self.wait_policy == .passive) {
+                self.caller.pool.io.futexWake(u32, &word.raw, @intCast(wake_limit));
+            }
+            return false;
+        }
+
+        fn awaitCompletion(self: *Self, generation: u32, background: usize, passive: bool) void {
+            const io = self.caller.pool.io;
+            for (self.completions[0..background]) |*slot| {
+                const completion = &slot.epoch;
+                var old = completion.load(.acquire);
+                while (old != generation) {
+                    if (passive) io.futexWaitUncancelable(u32, &completion.raw, old) else std.atomic.spinLoopHint();
+                    old = completion.load(.acquire);
+                }
+            }
+        }
+
+        fn nextGeneration(self: *Self) u32 {
+            var next = self.generation + generation_step;
+            if (next == first_fence) {
+                // Skipped workers may remember an old normal generation.
+                // Every worker must see a distinct fence before generations
+                // can repeat. Fences alternate because inactive slots may
+                // still contain the previous fence's acknowledgment.
+                const fence = self.next_fence;
+                _ = self.publish(fence | ticket_bit, self.background_lanes, 0);
+                self.awaitCompletion(fence, self.background_lanes, self.wait_policy == .passive);
+                self.next_fence = if (fence == first_fence) second_fence else first_fence;
+                next = generation_step;
+            }
+            self.generation = next;
+            return next;
         }
 
         /// Internal flat dispatch protocol. Call from the team's owner.
@@ -116,29 +226,33 @@ pub fn Team(comptime Ctx: type) type {
             std.debug.assert(!self.running and lanes > 1 and lanes <= self.laneCount());
             self.running = true;
             defer self.running = false;
-            self.publication.command = .{ .run = run, .context = context, .background_lanes = lanes - 1 };
-            const epoch = self.publish();
-            run(task, context, lanes - 1);
-
-            const io = self.caller.pool.io;
-            for (self.completions[0..self.background_lanes]) |*slot| {
-                const completion = &slot.epoch;
-                const old = completion.load(.acquire);
-                if (old != epoch) _ = waitForChange(self.wait_policy, io, completion, old);
+            const generation = self.nextGeneration();
+            const background = lanes - 1;
+            const tag: u32 = if (background == self.background_lanes) 0 else if (self.wait_policy == .passive and background == 1)
+                ticket_bit | 1
+            else
+                @intCast(background);
+            self.publication.command = .{ .run = run, .context = context };
+            const assist = self.publish(generation | tag, if (tag == ticket_bit | 1) 1 else self.background_lanes, background);
+            run(task, context, background);
+            if (assist) {
+                // A worker delayed by wake-up or descheduling hasn't claimed
+                // its slot yet. Run available slots on the owner's context.
+                const word = &self.publication.token;
+                var token = word.load(.monotonic);
+                while (token & width_mask != 0) {
+                    token = word.cmpxchgWeak(token, token - 1, .monotonic, .monotonic) orelse {
+                        const lane = (token & width_mask) - 1;
+                        run(task, context, lane);
+                        self.completions[lane].epoch.store(generation, .release);
+                        token = word.load(.monotonic);
+                        continue;
+                    };
+                }
             }
+            self.awaitCompletion(generation, background, assist or self.wait_policy == .passive);
         }
     };
-}
-
-fn waitForChange(policy: WaitPolicy, io: std.Io, word: *const std.atomic.Value(u32), seen: u32) u32 {
-    while (true) {
-        const epoch = word.load(.acquire);
-        if (epoch != seen) return epoch;
-        switch (policy) {
-            .passive => io.futexWaitUncancelable(u32, &word.raw, seen),
-            .active => std.atomic.spinLoopHint(),
-        }
-    }
 }
 
 fn retain(_: anytype, _: void) void {}
@@ -205,8 +319,7 @@ pub fn withTeam(
         }
     }
     defer {
-        team.publication.stopping = true;
-        if (team.background_lanes != 0) _ = team.publish();
+        if (team.background_lanes != 0) _ = team.publish(stop_generation | ticket_bit, team.background_lanes, 0);
         for (jobs[0..team.expected]) |*job| {
             if (job.job.handler != null) job.joinOrCall(&task, T.workerLoop);
         }
@@ -261,13 +374,86 @@ test "scoped teams preserve results and errors across worker counts" {
         try pool.start();
         const caller = pool.claimFlatCaller().?;
         defer pool.releaseCaller(caller);
-        for ([_]WaitPolicy{ .passive, .active }) |policy| {
+        for ([_]WaitPolicy{ .passive, .active, .adaptive }) |policy| {
             try withTeam(caller, .{ .wait_policy = policy, .startup_timeout_ns = std.time.ns_per_s }, Check{
                 .lanes = pool.parallelWorkerCount(),
                 .expected = expected,
             }, Check.run);
         }
     }
+}
+
+test "scoped team drains skipped lanes before reusing generations" {
+    const api = @import("../parallel.zig");
+    const Check = struct {
+        fn map(_: *core.Worker(void), _: void, index: usize) usize {
+            return index;
+        }
+
+        fn add(a: usize, b: usize) usize {
+            return a + b;
+        }
+
+        fn fold(team: *Team(void), max_workers: usize) !void {
+            const value = try api.parallelFoldInfallible(team, usize, {}, 128, .{
+                .serial_threshold = 0,
+                .max_workers = max_workers,
+                .schedule = .static,
+                .chunks_per_worker = 1,
+            }, 0, map, add);
+            try std.testing.expectEqual(@as(usize, 8128), value);
+        }
+
+        fn run(team: *Team(void), _: void) anyerror!void {
+            try std.testing.expectEqual(@as(usize, 4), team.laneCount());
+            for (0..4) |cycle| {
+                team.generation = first_fence - 2 * generation_step;
+                try fold(team, 2);
+                try fold(team, 2);
+                try std.testing.expectEqual(generation_step, team.generation);
+                const fence = if (cycle % 2 == 0) first_fence else second_fence;
+                for (team.completions[1..team.background_lanes]) |*slot| {
+                    try std.testing.expectEqual(fence, slot.epoch.load(.acquire));
+                }
+            }
+            try fold(team, 4);
+        }
+    };
+
+    var pool = try core.Pool(void).init(std.testing.allocator, std.testing.io, .{ .workers = 3, .max_workers = 3 });
+    defer pool.deinit();
+    try pool.start();
+    if (pool.parallelWorkerCount() != 4) return error.SkipZigTest;
+    const caller = pool.claimFlatCaller().?;
+    defer pool.releaseCaller(caller);
+    for ([_]WaitPolicy{ .passive, .active, .adaptive }) |policy| {
+        try withTeam(caller, .{ .wait_policy = policy, .startup_timeout_ns = std.time.ns_per_s }, {}, Check.run);
+    }
+}
+
+test "scoped adaptive dispatch runs each unclaimed slot once on the caller" {
+    const Check = struct {
+        caller: *core.Worker(void),
+        lanes: [4]usize = @splat(0),
+
+        fn run(task: *core.Task(void), context: *anyopaque, lane: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            std.debug.assert(task.worker == self.caller);
+            self.lanes[lane] += 1;
+        }
+    };
+    var pool = try core.Pool(void).init(std.testing.allocator, std.testing.io, .{ .max_workers = 0 });
+    defer pool.deinit();
+    try pool.start();
+    const caller = pool.claimFlatCaller().?;
+    defer pool.releaseCaller(caller);
+    var task = caller.beginFlat();
+    var team = Team(void){ .caller = caller, .background_lanes = 3, .wait_policy = .adaptive };
+    // Model a parked team whose workers haven't returned from the wake yet.
+    team.publication.token.store(parked_bit, .monotonic);
+    var check = Check{ .caller = caller };
+    team.dispatch(&task, &check, 4, Check.run);
+    try std.testing.expectEqual(@as([4]usize, @splat(1)), check.lanes);
 }
 
 test "scoped team fallback retains outstanding caller futures" {

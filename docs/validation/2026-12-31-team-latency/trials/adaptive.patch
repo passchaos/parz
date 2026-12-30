@@ -1,0 +1,56 @@
+--- a/src/parallel/team.zig
++++ b/src/parallel/team.zig
+@@ -10 +10,2 @@
+-const generation_step: u32 = 2 * max_lanes;
++const parked_bit: u32 = 2 * max_lanes;
++const generation_step: u32 = 4 * max_lanes;
+@@ -20,0 +22,2 @@
++    /// Poll briefly after a round and park when the next round is delayed.
++    adaptive,
+@@ -102,6 +105 @@
+-                var token = word.load(.acquire);
+-                while (token & generation_mask == seen) {
+-                    if (policy == .passive) io.futexWaitUncancelable(u32, &word.raw, token) else std.atomic.spinLoopHint();
+-                    token = word.load(.acquire);
+-                }
+-
++                const token = waitForRound(word, seen, io, policy);
+@@ -119 +117 @@
+-                    if (policy == .active) {
++                    if (policy != .passive) {
+@@ -138,0 +137,22 @@
++            }
++        }
++
++        fn waitForRound(word: *std.atomic.Value(u32), seen: u32, io: std.Io, comptime policy: WaitPolicy) u32 {
++            var spins: usize = 512;
++            var token = word.load(.acquire);
++            while (token & generation_mask == seen) {
++                switch (policy) {
++                    .passive => io.futexWaitUncancelable(u32, &word.raw, token),
++                    .active => std.atomic.spinLoopHint(),
++                    .adaptive => {
++                        if (spins != 0) {
++                            spins -= 1;
++                            std.atomic.spinLoopHint();
++                        } else if (token & parked_bit != 0) {
++                            io.futexWaitUncancelable(u32, &word.raw, token);
++                        } else if (word.cmpxchgWeak(token, token | parked_bit, .monotonic, .monotonic) == null) {
++                            io.futexWaitUncancelable(u32, &word.raw, token | parked_bit);
++                        }
++                    },
++                }
++                token = word.load(.acquire);
+@@ -139,0 +160 @@
++            return token;
+@@ -149,0 +171,7 @@
++            if (self.wait_policy == .adaptive) {
++                // A worker either marks the old token before this exchange
++                // or sees the new generation before it can sleep.
++                const old = word.swap(token, .release);
++                if (old & parked_bit != 0) self.caller.pool.io.futexWake(u32, &word.raw, @intCast(self.background_lanes));
++                return;
++            }
+@@ -164 +192 @@
+-                        .active => std.atomic.spinLoopHint(),
++                        .active, .adaptive => std.atomic.spinLoopHint(),

@@ -1,0 +1,127 @@
+--- a/src/parallel/team.zig
++++ b/src/parallel/team.zig
+@@ -107,0 +108 @@
++            const seen_mask = if (policy == .active) std.math.maxInt(u32) else generation_mask;
+@@ -110 +111 @@
+-                const token = waitForRound(word, seen, io, policy);
++                const token = waitForRound(word, seen, seen_mask, io, policy);
+@@ -118 +119 @@
+-                        seen = generation;
++                        seen = token & seen_mask;
+@@ -122 +123 @@
+-                    if (tag > ticket_bit) {
++                    if (policy != .active and tag > ticket_bit) {
+@@ -128 +129 @@
+-                        seen = generation;
++                        seen = token & seen_mask;
+@@ -132 +133 @@
+-                seen = generation;
++                seen = token & seen_mask;
+@@ -139 +140 @@
+-        inline fn waitForRound(word: *std.atomic.Value(u32), seen: u32, io: std.Io, comptime policy: WaitPolicy) u32 {
++        inline fn waitForRound(word: *std.atomic.Value(u32), seen: u32, comptime seen_mask: u32, io: std.Io, comptime policy: WaitPolicy) u32 {
+@@ -142 +143 @@
+-            while (token & generation_mask == seen) {
++            while (token & seen_mask == seen) {
+@@ -168 +169,2 @@
+-        fn publish(self: *Self, token: u32, wake_limit: usize, adaptive_width: usize) bool {
++        inline fn publish(self: *Self, token: u32, wake_limit: usize, adaptive_width: usize) bool {
++            if (self.wait_policy == .adaptive) return self.publishAdaptive(token, adaptive_width);
+@@ -170,18 +171,0 @@
+-            if (self.wait_policy == .adaptive) {
+-                var old = word.load(.monotonic);
+-                while (true) {
+-                    const parked = old & parked_bit != 0;
+-                    const use_tickets = parked and adaptive_width != 0;
+-                    const next = if (use_tickets)
+-                        (token & generation_mask) | ticket_bit | @as(u32, @intCast(adaptive_width))
+-                    else
+-                        token;
+-                    // Marking the wait and publishing the command use the
+-                    // same word. Either the publisher wakes that worker or
+-                    // the worker sees the new generation before it sleeps.
+-                    old = word.cmpxchgWeak(old, next, .release, .monotonic) orelse {
+-                        if (parked) self.caller.pool.io.futexWake(u32, &word.raw, @intCast(self.background_lanes));
+-                        return use_tickets;
+-                    };
+-                }
+-            }
+@@ -192,0 +177,20 @@
++        }
++
++        noinline fn publishAdaptive(self: *Self, token: u32, width: usize) bool {
++            const word = &self.publication.token;
++            var old = word.load(.monotonic);
++            while (true) {
++                const parked = old & parked_bit != 0;
++                const use_tickets = parked and width != 0;
++                const next = if (use_tickets)
++                    (token & generation_mask) | ticket_bit | @as(u32, @intCast(width))
++                else
++                    token;
++                // Marking the wait and publishing the command use the
++                // same word. Either the publisher wakes that worker or
++                // the worker sees the new generation before it sleeps.
++                old = word.cmpxchgWeak(old, next, .release, .monotonic) orelse {
++                    if (parked) self.caller.pool.io.futexWake(u32, &word.raw, @intCast(self.background_lanes));
++                    return use_tickets;
++                };
++            }
+@@ -207 +211 @@
+-        fn nextGeneration(self: *Self) u32 {
++        inline fn nextGeneration(self: *Self) u32 {
+@@ -210,8 +214 @@
+-                // Skipped workers may remember an old normal generation.
+-                // Every worker must see a distinct fence before generations
+-                // can repeat. Fences alternate because inactive slots may
+-                // still contain the previous fence's acknowledgment.
+-                const fence = self.next_fence;
+-                _ = self.publish(fence | ticket_bit, self.background_lanes, 0);
+-                self.awaitCompletion(fence, self.background_lanes, self.wait_policy == .passive);
+-                self.next_fence = if (fence == first_fence) second_fence else first_fence;
++                self.fenceGeneration();
+@@ -221,0 +219,27 @@
++        }
++
++        noinline fn fenceGeneration(self: *Self) void {
++            @branchHint(.cold);
++            // Every worker must see a distinct fence before generations
++            // can repeat. Inactive slots may still contain the previous
++            // fence's acknowledgment.
++            const fence = self.next_fence;
++            _ = self.publish(fence | ticket_bit, self.background_lanes, 0);
++            self.awaitCompletion(fence, self.background_lanes, self.wait_policy == .passive);
++            self.next_fence = if (fence == first_fence) second_fence else first_fence;
++        }
++
++        noinline fn runUnclaimed(self: *Self, task: *Task, context: *anyopaque, generation: u32, run: Run) void {
++            // A worker delayed by wake-up or descheduling hasn't claimed
++            // its slot yet. Run available slots on the owner's context.
++            const word = &self.publication.token;
++            var token = word.load(.monotonic);
++            while (token & width_mask != 0) {
++                token = word.cmpxchgWeak(token, token - 1, .monotonic, .monotonic) orelse {
++                    const lane = (token & width_mask) - 1;
++                    run(task, context, lane);
++                    self.completions[lane].epoch.store(generation, .release);
++                    token = word.load(.monotonic);
++                    continue;
++                };
++            }
+@@ -238,15 +262 @@
+-            if (assist) {
+-                // A worker delayed by wake-up or descheduling hasn't claimed
+-                // its slot yet. Run available slots on the owner's context.
+-                const word = &self.publication.token;
+-                var token = word.load(.monotonic);
+-                while (token & width_mask != 0) {
+-                    token = word.cmpxchgWeak(token, token - 1, .monotonic, .monotonic) orelse {
+-                        const lane = (token & width_mask) - 1;
+-                        run(task, context, lane);
+-                        self.completions[lane].epoch.store(generation, .release);
+-                        token = word.load(.monotonic);
+-                        continue;
+-                    };
+-                }
+-            }
++            if (assist) self.runUnclaimed(task, context, generation, run);
