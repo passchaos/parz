@@ -1,0 +1,140 @@
+diff --git a/src/parallel/team.zig b/src/parallel/team.zig
+index a1c8375..170b2d0 100644
+--- a/src/parallel/team.zig
++++ b/src/parallel/team.zig
+@@ -44,8 +44,11 @@ pub const Options = struct {
+     wait_policy: WaitPolicy = .passive,
+     /// Wait up to this duration for the startup jobs offered to the pool.
+     /// Zero takes the ready lanes immediately after publication.
+     startup_timeout_ns: u64 = 2 * std.time.ns_per_ms,
++    /// Begin the scope with the offered logical lane count. Unstarted workers
++    /// can join as the caller and the ready workers execute the first rounds.
++    overlap_admission: bool = false,
+ };
+
+ pub fn Team(comptime Ctx: type) type {
+     return struct {
+@@ -73,8 +76,9 @@ pub fn Team(comptime Ctx: type) type {
+         };
+
+         caller: *Worker,
+         wait_policy: WaitPolicy,
++        overlap_admission: bool = false,
+         expected: usize = 0,
+         joined: std.atomic.Value(usize) = .init(0),
+         ready: std.Io.Event = .unset,
+         background_lanes: usize = 0,
+@@ -104,8 +108,9 @@ pub fn Team(comptime Ctx: type) type {
+             return null;
+         }
+
+         fn workerLoop(task: *Task, self: *Self) void {
++            if (task.worker == self.caller) return;
+             const index = self.joinTeam() orelse return;
+             const io = self.caller.pool.io;
+             if (index + 1 == self.expected) self.ready.set(io);
+             switch (self.wait_policy) {
+@@ -251,10 +256,17 @@ pub fn Team(comptime Ctx: type) type {
+                 // Every worker must see a distinct fence before generations
+                 // can repeat. Fences alternate because inactive slots may
+                 // still contain the previous fence's acknowledgment.
+                 const fence = self.next_fence;
++                const admitted = if (self.overlap_admission)
++                    self.joined.fetchOr(sealed, .acq_rel) & ~sealed
++                else
++                    self.background_lanes;
+                 _ = self.publish(fence | ticket_bit, self.background_lanes, 0);
+-                self.awaitCompletion(fence, self.background_lanes, self.wait_policy == .passive);
++                self.awaitCompletion(fence, admitted, self.wait_policy == .passive);
++                for (self.completions[admitted..self.background_lanes]) |*slot| {
++                    slot.epoch.store(fence, .monotonic);
++                }
+                 self.next_fence = if (fence == first_fence) second_fence else first_fence;
+                 next = generation_step;
+             }
+             self.generation = next;
+@@ -267,14 +279,18 @@ pub fn Team(comptime Ctx: type) type {
+             self.running = true;
+             defer self.running = false;
+             const generation = self.nextGeneration();
+             const background = lanes - 1;
+-            const tag: u32 = if (background == self.background_lanes) 0 else if (self.wait_policy == .passive and background == 1)
++            const incomplete = self.overlap_admission and
++                self.joined.load(.monotonic) & ~sealed < self.background_lanes;
++            const tag: u32 = if (incomplete)
++                ticket_bit | @as(u32, @intCast(background))
++            else if (background == self.background_lanes) 0 else if (self.wait_policy == .passive and background == 1)
+                 ticket_bit | 1
+             else
+                 @intCast(background);
+             self.publication.command = .{ .run = run, .context = context };
+-            const assist = self.publish(generation | tag, if (tag == ticket_bit | 1) 1 else self.background_lanes, background);
++            const assist = self.publish(generation | tag, if (tag == ticket_bit | 1) 1 else self.background_lanes, background) or incomplete;
+             run(task, context, background);
+             if (assist) {
+                 // A worker delayed by wake-up or descheduling hasn't claimed
+                 // its slot yet. Run available slots on the owner's context.
+@@ -288,9 +304,12 @@ pub fn Team(comptime Ctx: type) type {
+                         token = word.load(.monotonic);
+                         continue;
+                     };
+                 }
+-                self.awaitAssistedCompletion(generation, background);
++                if (self.wait_policy == .active)
++                    self.awaitCompletion(generation, background, false)
++                else
++                    self.awaitAssistedCompletion(generation, background);
+             } else {
+                 self.awaitCompletion(generation, background, self.wait_policy == .passive);
+             }
+         }
+@@ -335,9 +354,13 @@ pub fn withTeam(
+         @atomicLoad(?*anyopaque, &caller.shared_head.next_or_null, .acquire) == null)
+         @min(budget - 1, pool.spawned_background, pool.execute_states.len)
+     else
+         0;
+-    var team = T{ .caller = caller, .wait_policy = options.wait_policy };
++    var team = T{
++        .caller = caller,
++        .wait_policy = options.wait_policy,
++        .overlap_admission = options.overlap_admission,
++    };
+     if (requested == 0) return body(&team, shared);
+
+     var task = caller.beginFlat();
+     var jobs: [max_lanes - 1]T.Future = undefined;
+@@ -350,10 +373,14 @@ pub fn withTeam(
+     if (!tail.tryJoin(&task)) retain(&task, {});
+
+     // The caller and only the offered lane slots can participate in rounds.
+     for (team.completions[0 .. team.expected + 1]) |*slot| slot.epoch = .init(0);
+-    if (team.expected != 0) waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns, options.wait_policy);
+-    team.background_lanes = team.joined.fetchOr(sealed, .acq_rel);
++    if (options.overlap_admission) {
++        team.background_lanes = team.expected;
++    } else {
++        if (team.expected != 0) waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns, options.wait_policy);
++        team.background_lanes = team.joined.fetchOr(sealed, .acq_rel);
++    }
+     var unoffered = requested;
+     while (unoffered > team.expected) {
+         unoffered -= 1;
+         const job = &jobs[unoffered];
+@@ -370,12 +397,16 @@ pub fn withTeam(
+             job.job = .pending();
+         }
+     }
+     defer {
++        const admitted = if (options.overlap_admission)
++            team.joined.fetchOr(sealed, .acq_rel) & ~sealed
++        else
++            team.background_lanes;
+         if (team.background_lanes != 0) _ = team.publish(stop_generation | ticket_bit, team.background_lanes, 0);
+         // Full admission means every offered future has an execute state.
+         // Share one polling budget across all of the retiring workers.
+-        var spins = if (options.wait_policy != .passive and team.background_lanes == team.expected) scope_spins else 0;
++        var spins = if (options.wait_policy != .passive and admitted == team.expected) scope_spins else 0;
+         for (jobs[0..team.expected]) |*job| {
+             if (spins != 0) {
+                 const done = &job.job.getExecuteState().done;
+                 while (!done.isSet() and spins != 0) : (spins -= 1) std.atomic.spinLoopHint();

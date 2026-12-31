@@ -171,7 +171,9 @@ operation.
 `.active` polls between rounds and is intended for short bursts with dedicated
 CPU time. `.adaptive` polls for a bounded interval before parking. When
 workers have parked, the caller can run unclaimed slots on its own worker
-context while they wake up. A scope retains its admitted workers until exit.
+context while they wake up. Active and adaptive scopes also poll briefly
+while waiting for startup and while joining a fully admitted team. A scope
+retains its admitted workers until exit.
 Flat-call options control the per-round lane budget, serial fallback,
 cancellation, and partitioning. A passive two-lane round can use any admitted
 background worker. The static schedule fixes the partition and result order.

@@ -24,6 +24,11 @@ const assist_completion_spins: usize = switch (builtin.cpu.arch) {
     else => 32,
 };
 
+const scope_spins: usize = switch (builtin.cpu.arch) {
+    .aarch64, .aarch64_be => 4096,
+    else => 128,
+};
+
 pub const WaitPolicy = enum {
     /// Release idle CPU time between rounds.
     passive,
@@ -78,7 +83,7 @@ pub fn Team(comptime Ctx: type) type {
         next_fence: u32 = first_fence,
         running: bool = false,
         fold_results_in_use: bool = false,
-        completions: [max_lanes]Completion = @splat(.{}),
+        completions: [max_lanes]Completion = undefined,
 
         /// Number of lanes available to a flat call. A nested call on the
         /// owner uses the current lane while a command is in flight.
@@ -294,9 +299,17 @@ pub fn Team(comptime Ctx: type) type {
 
 fn retain(_: anytype, _: void) void {}
 
-fn waitForAdmission(ready: *std.Io.Event, io: std.Io, timeout_ns: u64) void {
+fn waitForAdmission(ready: *std.Io.Event, io: std.Io, timeout_ns: u64, policy: WaitPolicy) void {
     if (timeout_ns == 0 or ready.isSet()) return;
     const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromNanoseconds(timeout_ns), .clock = .awake });
+    // A promptly admitted team can enter without parking its caller.
+    // Keep the same deadline when polling has to fall back to a timed wait.
+    if (policy != .passive and timeout_ns >= 16 * std.time.ns_per_us) {
+        for (0..scope_spins) |_| {
+            if (ready.isSet()) return;
+            std.atomic.spinLoopHint();
+        }
+    }
     while (!ready.isSet()) {
         ready.waitTimeout(io, .{ .deadline = deadline }) catch |err| switch (err) {
             error.Canceled => return,
@@ -336,7 +349,9 @@ pub fn withTeam(
     // heartbeat tick cannot offer jobs beyond the admission budget.
     if (!tail.tryJoin(&task)) retain(&task, {});
 
-    if (team.expected != 0) waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns);
+    // The caller and only the offered lane slots can participate in rounds.
+    for (team.completions[0 .. team.expected + 1]) |*slot| slot.epoch = .init(0);
+    if (team.expected != 0) waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns, options.wait_policy);
     team.background_lanes = team.joined.fetchOr(sealed, .acq_rel);
     var unoffered = requested;
     while (unoffered > team.expected) {
@@ -357,7 +372,14 @@ pub fn withTeam(
     }
     defer {
         if (team.background_lanes != 0) _ = team.publish(stop_generation | ticket_bit, team.background_lanes, 0);
+        // Full admission means every offered future has an execute state.
+        // Share one polling budget across all of the retiring workers.
+        var spins = if (options.wait_policy != .passive and team.background_lanes == team.expected) scope_spins else 0;
         for (jobs[0..team.expected]) |*job| {
+            if (spins != 0) {
+                const done = &job.job.getExecuteState().done;
+                while (!done.isSet() and spins != 0) : (spins -= 1) std.atomic.spinLoopHint();
+            }
             if (job.job.handler != null) job.joinOrCall(&task, T.workerLoop);
         }
     }
@@ -485,7 +507,12 @@ test "scoped adaptive dispatch runs each unclaimed slot once on the caller" {
     const caller = pool.claimFlatCaller().?;
     defer pool.releaseCaller(caller);
     var task = caller.beginFlat();
-    var team = Team(void){ .caller = caller, .background_lanes = 3, .wait_policy = .adaptive };
+    var team = Team(void){
+        .caller = caller,
+        .background_lanes = 3,
+        .wait_policy = .adaptive,
+        .completions = @splat(.{}),
+    };
     // Model a parked team whose workers haven't returned from the wake yet.
     team.publication.token.store(parked_bit, .monotonic);
     var check = Check{ .caller = caller };

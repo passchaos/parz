@@ -1,0 +1,13 @@
+diff --git a/bench/compare/flat.zig b/bench/compare/flat.zig
+index 8d660c6..7b9893f 100644
+--- a/bench/compare/flat.zig
++++ b/bench/compare/flat.zig
+@@ -154,7 +154,7 @@ pub fn main(init: std.process.Init) !void {
+             .caller_cpu = caller_cpu,
+         },
+         .options = .{ .serial_threshold = 0, .max_chunks = chunks, .chunks_per_worker = chunks_per_lane, .schedule = schedule },
+-        .team_options = .{ .wait_policy = policy, .startup_timeout_ns = 200 * std.time.ns_per_ms },
++        .team_options = .{ .wait_policy = policy, .overlap_admission = scope_rounds != 0, .startup_timeout_ns = 200 * std.time.ns_per_ms },
+         .scope_rounds = scope_rounds,
+         .checksum = flat_kernel(kind, data.ptr, 0, count),
+     };

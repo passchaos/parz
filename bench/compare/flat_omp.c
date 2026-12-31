@@ -45,7 +45,13 @@ void flat_idle(unsigned ms, struct idle_time *idle) {
     idle->wall_ns = flat_now() - wall;
 }
 
+// The resident OpenMP code calls this with a constant start index in its
+// serial leg. GCC can clone that call even when inlining is disabled.
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noipa))
+#else
 __attribute__((noinline))
+#endif
 uint64_t flat_kernel(unsigned kind, const uint64_t *data, size_t start, size_t end) {
     uint64_t total = 0;
     if (kind == 0) {

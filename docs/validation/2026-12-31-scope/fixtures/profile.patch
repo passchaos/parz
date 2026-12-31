@@ -1,0 +1,64 @@
+diff --git a/bench/compare/flat.zig b/bench/compare/flat.zig
+index 8d660c6..0a105e3 100644
+--- a/bench/compare/flat.zig
++++ b/bench/compare/flat.zig
+@@ -35,8 +35,13 @@ const Trial = struct {
+     checksum: u64,
+     samples: [rounds]Sample = undefined,
+     startup_begin: u64 = 0,
+     startup_ns: u64 = 0,
++    scope_entered: u64 = 0,
++    scope_finished: u64 = 0,
++    scope_entry_ns: u64 = 0,
++    scope_body_ns: u64 = 0,
++    scope_exit_ns: u64 = 0,
+
+     fn map(_: *parz.Worker(void), c: *const Case, chunk: parz.Chunk) u64 {
+         return flat_kernel(c.kind, c.data, chunk.start, chunk.end);
+     }
+@@ -51,10 +56,12 @@ const Trial = struct {
+         try self.measure(team, null);
+     }
+
+     fn runScope(team: *parz.Team(void), self: *Trial) anyerror!void {
++        self.scope_entered = flat_now();
+         if (team.laneCount() != self.case.lanes) return error.TeamCountMismatch;
+         try self.runRounds(team, false, self.scope_rounds);
++        self.scope_finished = flat_now();
+     }
+
+     inline fn runRounds(self: *Trial, executor: anytype, serial: bool, count: usize) !void {
+         const c = &self.case;
+@@ -82,9 +89,16 @@ const Trial = struct {
+                     if (comptime scope_engine) |engine| {
+                         if (serial) {
+                             try self.runRounds({}, true, self.scope_rounds);
+                         } else switch (engine) {
+-                            .team => try parz.withTeam(executor, self.team_options, self, runScope),
++                            .team => {
++                                const entered = flat_now();
++                                try parz.withTeam(executor, self.team_options, self, runScope);
++                                const left = flat_now();
++                                self.scope_entry_ns += self.scope_entered - entered;
++                                self.scope_body_ns += self.scope_finished - self.scope_entered;
++                                self.scope_exit_ns += left - self.scope_finished;
++                            },
+                             .openmp_team => if (flat_openmp_scope(c, self.checksum, self.scope_rounds) != 0)
+                                 return error.ChecksumMismatch,
+                             .pool, .openmp => try self.runRounds(executor, false, self.scope_rounds),
+                         }
+@@ -204,8 +218,14 @@ pub fn main(init: std.process.Init) !void {
+             }
+         },
+     }
+
++    if (scope_rounds != 0 and engine == .team) {
++        const batches = repetitions * (rounds + 1);
++        std.debug.print("scope_parts entry_ns={d} body_ns={d} exit_ns={d}\n", .{
++            trial.scope_entry_ns / batches, trial.scope_body_ns / batches, trial.scope_exit_ns / batches,
++        });
++    }
+     var serial: [rounds]u64 = undefined;
+     var parallel: [rounds]u64 = undefined;
+     for (trial.samples, 0..) |sample, round| {
+         serial[round] = sample.serial_ns;
