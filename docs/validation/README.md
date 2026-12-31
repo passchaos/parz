@@ -5,6 +5,9 @@ summaries where applicable, and raw logs, patches, or assembly snapshots. The
 reports describe the code state and host at measurement time; re-run the
 benchmarks to verify a claim on another machine.
 
+- Caller execution for cold fixed spans on M5 Pro, with burst and heavy
+  controls, Linux standby trials, and three-device verification.
+  [2026-12-31 cold owner spans](2026-12-31-cold-owner-spans/README.md)
 - Cold adaptive scopes, measured wake phases, and Linux wake fanout with
   same-kernel OpenMP and Rayon controls on all three devices.
   [2026-12-31 adaptive wake width](2026-12-31-adaptive-wake-width/README.md)

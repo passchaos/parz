@@ -61,6 +61,15 @@ pub fn AdaptiveTeam(comptime Task: type) type {
         const measure_wake = builtin.os.tag == .linux;
         const wake_all_limit = 8;
         const min_span_ns = 2500;
+        const darwin = builtin.os.tag == .macos;
+        const cold_gap_ns = 200 * std.time.ns_per_us;
+        pub const max_local_work_ns = 16 * std.time.ns_per_us;
+
+        /// Sample the published owner span or try the fixed slots locally.
+        pub const Cold = struct {
+            start: ?std.Io.Timestamp = null,
+            sample: bool = false,
+        };
         const refresh_interval = 8;
 
         pub const Entry = struct { ticket: ?Ticket };
@@ -70,7 +79,10 @@ pub fn AdaptiveTeam(comptime Task: type) type {
         generation: u32 = 0,
         completions: []Completion = &.{},
         /// Only the reserved scope's owner reads and updates this observation.
-        observation: if (measure_wake) Observation else void = if (measure_wake) .{} else {},
+        observation: if (measure_wake or darwin) Observation else void =
+            if (measure_wake or darwin) .{} else {},
+        last_cold: if (darwin) ?std.Io.Timestamp else void = if (darwin) null else {},
+        burst: if (darwin) u8 else void = if (darwin) 0 else {},
 
         pub fn open(self: *Self) void {
             _ = self.token.fetchOr(open_bit, .monotonic);
@@ -80,6 +92,41 @@ pub fn AdaptiveTeam(comptime Task: type) type {
             // Keep the count of workers polling pool-owned storage. Those
             // workers can take part in the next scope or drop their count.
             _ = self.token.fetchAnd(present_mask, .release);
+        }
+
+        pub fn coldPlan(self: *Self, width: usize, shape: Shape, run: Run, io: std.Io) Cold {
+            if (self.token.load(.monotonic) & present_mask != 0) return .{};
+            const now = std.Io.Clock.awake.now(io);
+            const last = self.last_cold;
+            self.last_cold = now;
+            if (last) |previous| {
+                if (previous.durationTo(now).nanoseconds < cold_gap_ns) {
+                    // Keep starting workers for this shape after a burst,
+                    // including the first round of its next few scopes.
+                    if (self.observation.matches(shape, width, run)) self.burst = 32;
+                    return .{};
+                }
+            }
+            if (!self.observation.matches(shape, width, run) or self.observation.until_refresh == 0)
+                return .{ .sample = true };
+            self.observation.until_refresh -= 1;
+            if (self.burst != 0) {
+                self.burst -= 1;
+                return .{};
+            }
+            if (self.observation.wide) return .{};
+            return .{ .start = now };
+        }
+
+        pub fn recordCold(self: *Self, width: usize, shape: Shape, run: Run, heavy: bool) void {
+            if (!self.observation.matches(shape, width, run)) self.burst = 0;
+            self.observation = .{
+                .run = run,
+                .shape = shape,
+                .width = width,
+                .wide = heavy,
+                .until_refresh = refresh_interval - 1,
+            };
         }
 
         pub fn isOpen(self: *const Self) bool {
@@ -217,6 +264,7 @@ pub fn AdaptiveTeam(comptime Task: type) type {
             shape: ?Shape,
             comptime run: Run,
             io: std.Io,
+            cold_sample: bool,
         ) void {
             if (!round.tickets) {
                 run(task, context, width);
@@ -239,6 +287,11 @@ pub fn AdaptiveTeam(comptime Task: type) type {
                     .wide = elapsed.nanoseconds >= min_span_ns,
                     .until_refresh = refresh_interval - 1,
                 };
+            } else if (darwin and cold_sample) {
+                const start = std.Io.Clock.awake.now(io);
+                run(task, context, width);
+                const elapsed = start.durationTo(std.Io.Clock.awake.now(io));
+                self.recordCold(width, shape.?, run, elapsed.nanoseconds * @as(i96, @intCast(width + 1)) > max_local_work_ns);
             } else run(task, context, width);
             var pending = (@as(usize, 1) << @intCast(width)) - 1;
             var word = self.token.load(.monotonic);
@@ -312,7 +365,7 @@ test "adaptive rounds clear stale completions when the generation wraps" {
         const entry = mailbox.enlist(0).?;
         mailbox.runTicket(task, entry.ticket.?, scheduler);
     }
-    mailbox.assist(&caller, 2, cold, &frame, null, Probe.run, scheduler.io);
+    mailbox.assist(&caller, 2, cold, &frame, null, Probe.run, scheduler.io, false);
     try std.testing.expectEqual([3]usize{ 5, 3, 17 }, frame.values);
 
     mailbox.generation = generation_limit;
@@ -331,7 +384,7 @@ test "adaptive rounds clear stale completions when the generation wraps" {
         thread.* = try std.Thread.spawn(.{}, Harness.workerMain, .{ &mailbox, task, index, scheduler });
         launched += 1;
     }
-    mailbox.assist(&caller, 1, narrow, &frame, null, Probe.run, scheduler.io);
+    mailbox.assist(&caller, 1, narrow, &frame, null, Probe.run, scheduler.io, false);
     try std.testing.expectEqual([3]usize{ 3, 17, 0 }, frame.values);
 }
 
@@ -364,7 +417,7 @@ test "adaptive wake observations match fixed spans and expire after repeated col
         try std.testing.expectEqual(@as(u32, 2), round.wake_count);
         try std.testing.expectEqual(round_index + 1 == Mailbox.refresh_interval, round.sample);
         try std.testing.expectEqual(@as(usize, 0), mailbox.token.load(.monotonic) & relay_bit);
-        mailbox.assist(&caller, 2, round, &calls, shape, Probe.run, std.testing.io);
+        mailbox.assist(&caller, 2, round, &calls, shape, Probe.run, std.testing.io, false);
         try std.testing.expectEqual([3]usize{ round_index + 1, round_index + 1, round_index + 1 }, calls);
     }
 
@@ -373,5 +426,5 @@ test "adaptive wake observations match fixed spans and expire after repeated col
     try std.testing.expectEqual(@as(u32, 1), round.wake_count);
     try std.testing.expect(round.sample);
     try std.testing.expect(mailbox.token.load(.monotonic) & relay_bit != 0);
-    mailbox.assist(&caller, 2, round, &calls, changed, Probe.run, std.testing.io);
+    mailbox.assist(&caller, 2, round, &calls, changed, Probe.run, std.testing.io, false);
 }

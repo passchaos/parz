@@ -312,10 +312,31 @@ pub fn Team(comptime Ctx: type) type {
             }
             if (self.pooled_adaptive) {
                 const pool = self.caller.pool;
-                const width = lanes - 1;
+                var remaining = lanes;
+                const cold = if (builtin.os.tag == .macos and shape != null)
+                    pool.adaptive_team.coldPlan(lanes - 1, shape.?, run, pool.io)
+                else
+                    @TypeOf(pool.adaptive_team).Cold{};
+                if (cold.start) |start| {
+                    const budget = @TypeOf(pool.adaptive_team).max_local_work_ns;
+                    // Publish only the low slots if these spans take longer
+                    // than expected. Their result indices stay the same.
+                    while (remaining != 0) {
+                        remaining -= 1;
+                        run(task, context, remaining);
+                        if (remaining > 1) {
+                            const elapsed = start.durationTo(std.Io.Clock.awake.now(pool.io)).nanoseconds;
+                            if (elapsed * @as(i96, @intCast(lanes)) > budget * @as(i96, @intCast(lanes - remaining)))
+                                break;
+                        }
+                    }
+                    if (remaining != 0) pool.adaptive_team.recordCold(lanes - 1, shape.?, run, true);
+                    if (remaining == 0) return;
+                }
+                const width = remaining - 1;
                 const round = pool.adaptive_team.publish(width, self.background_lanes, context, shape, run);
                 if (round.wake_count != 0) pool.wakeAdaptiveTeam(round.wake_count);
-                pool.adaptive_team.assist(task, width, round, context, shape, run, pool.io);
+                pool.adaptive_team.assist(task, width, round, context, shape, run, pool.io, cold.sample);
                 return;
             }
             const generation = self.nextGeneration();
@@ -729,6 +750,84 @@ test "scoped adaptive dispatch runs each unclaimed slot once on the caller" {
     var check = Check{ .caller = caller };
     team.dispatch(&task, &check, 4, Check.run);
     try std.testing.expectEqual(@as([4]usize, @splat(1)), check.lanes);
+}
+
+test "cold adaptive fixed spans preserve slots through local and published rounds" {
+    if (comptime builtin.os.tag != .macos or builtin.single_threaded) return error.SkipZigTest;
+
+    const Check = struct {
+        caller: *core.Worker(void),
+        time_ns: i96 = 0,
+        span_ns: i96 = 100,
+        calls: [6]usize = @splat(0),
+
+        fn now(raw: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return .fromNanoseconds(self.time_ns);
+        }
+
+        fn run(task: *core.Task(void), raw: *anyopaque, lane: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            std.debug.assert(task.worker == self.caller);
+            self.calls[lane] += 1;
+            self.time_ns += self.span_ns;
+        }
+    };
+    var pool = try core.Pool(void).init(std.testing.allocator, std.testing.io, .{ .max_workers = 0 });
+    defer pool.deinit();
+    try pool.start();
+    const caller = pool.claimFlatCaller().?;
+    defer pool.releaseCaller(caller);
+    var task = caller.beginFlat();
+    var check = Check{ .caller = caller };
+    var vtable = pool.io.vtable.*;
+    vtable.now = Check.now;
+    const original_io = pool.io;
+    pool.io = .{ .userdata = &check, .vtable = &vtable };
+    defer pool.io = original_io;
+
+    const mailbox = &pool.adaptive_team;
+    mailbox.open();
+    defer mailbox.close();
+    for (2..check.calls.len + 1) |lanes| {
+        var team = Team(void){
+            .caller = caller,
+            .background_lanes = lanes - 1,
+            .wait_policy = .adaptive,
+            .pooled_adaptive = true,
+        };
+        var expected: [6]usize = @splat(0);
+        const shape = Shape{ .items = 600, .chunks = lanes };
+
+        check = .{ .caller = caller, .time_ns = check.time_ns + std.time.ns_per_ms };
+        const previous = mailbox.generation;
+        team.dispatchStatic(&task, &check, lanes, shape, Check.run);
+        const sampled = mailbox.generation;
+        try std.testing.expectEqual(previous + 1, sampled);
+
+        check.time_ns += std.time.ns_per_ms;
+        team.dispatchStatic(&task, &check, lanes, shape, Check.run);
+        try std.testing.expectEqual(sampled, mailbox.generation);
+
+        team.dispatchStatic(&task, &check, lanes, shape, Check.run);
+        check.time_ns += std.time.ns_per_ms;
+        team.dispatchStatic(&task, &check, lanes, shape, Check.run);
+        try std.testing.expectEqual(sampled + 2, mailbox.generation);
+        @memset(expected[0..lanes], 4);
+        try std.testing.expectEqual(expected, check.calls);
+
+        if (lanes > 2) {
+            const changed = Shape{ .items = shape.items * 2, .chunks = lanes };
+            check.time_ns += std.time.ns_per_ms;
+            team.dispatchStatic(&task, &check, lanes, changed, Check.run);
+            check.time_ns += std.time.ns_per_ms;
+            check.span_ns = @TypeOf(mailbox.*).max_local_work_ns;
+            team.dispatchStatic(&task, &check, lanes, changed, Check.run);
+            try std.testing.expectEqual(sampled + 4, mailbox.generation);
+            @memset(expected[0..lanes], 6);
+            try std.testing.expectEqual(expected, check.calls);
+        }
+    }
 }
 
 test "scoped adaptive completion wakes the waiting owner" {
