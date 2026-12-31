@@ -172,7 +172,8 @@ capacity throughout an operation.
 CPU time. `.adaptive` polls for a bounded interval before parking. When
 workers have parked, the caller can run unclaimed slots on its own worker
 context while they wake up. Active and adaptive scopes also poll briefly
-while waiting for startup. A scope retains its admitted workers until exit.
+while waiting for eager startup. Eager scopes retain their admitted workers
+until exit.
 
 On 64-bit targets, an active scope that reserves the entire idle pool
 can dispatch through pool-owned storage with two to 32 background lanes.
@@ -183,13 +184,14 @@ parked workers. The pool allocates the completion slots during
 `Pool.init`, bounded by the worker and execution-state budgets.
 
 An adaptive scope with `.startup = .on_demand` can reserve the whole idle
-pool and enter its body with the granted logical width. The first parallel
-round wakes one parked worker. That worker can wake the remaining workers
-when more than one slot still needs execution. The caller runs any
-unclaimed slots with its own context, and `laneCount()` includes those
-logical lanes. If the pool cannot grant a whole team, eager admission
-applies the requested startup timeout. The policy targets short scopes
-where waiting for every worker would dominate the work.
+pool and enter its body with the granted logical width. A round with parked
+workers wakes one worker, which can wake more workers if unclaimed slots
+remain. The caller runs any unclaimed slots with its own context, and
+`laneCount()` includes those logical lanes. A round uses fixed lanes when
+all background workers are polling. After each round joins its callbacks,
+scope exit releases the reservation independently of worker retirement.
+If the pool cannot grant a whole team, eager admission applies the requested
+startup timeout.
 
 Flat-call options control the per-round lane budget, serial fallback,
 cancellation, and partitioning. A passive two-lane round can use any admitted

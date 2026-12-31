@@ -59,10 +59,6 @@ pub const Handoff = struct {
         return self.available.load(.monotonic) & bit != 0;
     }
 
-    pub fn pendingCount(self: *const Handoff) u32 {
-        return @popCount(self.available.load(.monotonic));
-    }
-
     pub inline fn claim(self: *Handoff, bit: usize, io: std.Io) ?*const Work {
         if (!self.hasAssignment(bit)) return null;
         const previous = self.available.fetchAnd(~bit, .acquire);

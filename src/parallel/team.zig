@@ -55,30 +55,6 @@ pub const Options = struct {
     startup_timeout_ns: u64 = 2 * std.time.ns_per_ms,
 };
 
-/// Only the scope owner changes the phase. Workers may take the relay once
-/// they acquire a published round with more than one unclaimed slot.
-const OnDemand = struct {
-    phase: union(enum) {
-        first_round,
-        admitting,
-        full,
-        sealed: usize,
-    },
-    relay: std.atomic.Value(bool),
-
-    fn needsTickets(self: *OnDemand, ready: *const std.Io.Event) bool {
-        switch (self.phase) {
-            .full => return false,
-            .sealed => return true,
-            .first_round, .admitting => {
-                if (!ready.isSet()) return true;
-                self.phase = .full;
-                return false;
-            },
-        }
-    }
-};
-
 pub fn Team(comptime Ctx: type) type {
     return struct {
         const Self = @This();
@@ -88,11 +64,12 @@ pub fn Team(comptime Ctx: type) type {
         const Future = core.Future(Ctx, *Self, void);
         const Worker = core.Worker(Ctx);
         const Run = *const fn (*Task, *anyopaque, usize) void;
-        pub const fold_result_bytes = 32;
-        pub const fold_result_alignment = 16;
+        const FoldResult = PoolType.TeamResult;
+        pub const fold_result_bytes = @sizeOf(FoldResult);
+        pub const fold_result_alignment = @alignOf(FoldResult);
         const Completion = struct {
             epoch: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
-            result: [fold_result_bytes]u8 align(fold_result_alignment) = undefined,
+            result: FoldResult = .{},
         };
         const Command = struct {
             run: Run,
@@ -111,7 +88,7 @@ pub fn Team(comptime Ctx: type) type {
         ready: std.Io.Event = .unset,
         admitted_mask: usize = undefined,
         active_participants: usize = 0,
-        on_demand: ?*OnDemand = null,
+        pooled_adaptive: bool = false,
         background_lanes: usize = 0,
         publication: Publication = .{},
         generation: u32 = 0,
@@ -128,7 +105,9 @@ pub fn Team(comptime Ctx: type) type {
 
         pub fn foldResult(self: *Self, comptime T: type, lane: usize) *T {
             comptime std.debug.assert(@sizeOf(T) <= fold_result_bytes and @alignOf(T) <= fold_result_alignment);
-            return @ptrCast(&self.completions[lane].result);
+            if (self.pooled_adaptive)
+                return @ptrCast(&self.caller.pool.adaptive_team.completions[lane].result.bytes);
+            return @ptrCast(&self.completions[lane].result.bytes);
         }
 
         fn joinTeam(self: *Self) ?usize {
@@ -147,13 +126,7 @@ pub fn Team(comptime Ctx: type) type {
             // if some assignments were withdrawn.
             _ = waitForRound(&self.publication.token, 0, io, .active);
             const lower_workers = (@as(usize, 1) << @intCast(task.worker.index)) - 1;
-            self.runRounds(task, @popCount(self.admitted_mask & lower_workers), io, .active, false);
-        }
-
-        fn onDemandWorker(raw_task: *anyopaque, raw_team: *anyopaque) void {
-            const task: *Task = @ptrCast(@alignCast(raw_task));
-            const self: *Self = @ptrCast(@alignCast(raw_team));
-            self.runRounds(task, task.worker.index, task.worker.pool.io, .adaptive, true);
+            self.runRounds(task, @popCount(self.admitted_mask & lower_workers), io, .active);
         }
 
         fn workerLoop(task: *Task, self: *Self) void {
@@ -161,11 +134,11 @@ pub fn Team(comptime Ctx: type) type {
             const io = self.caller.pool.io;
             if (index + 1 == self.expected) self.ready.set(io);
             switch (self.wait_policy) {
-                inline else => |policy| self.runRounds(task, index, io, policy, false),
+                inline else => |policy| self.runRounds(task, index, io, policy),
             }
         }
 
-        fn runRounds(self: *Self, task: *Task, index: usize, io: std.Io, comptime policy: WaitPolicy, comptime relay: bool) void {
+        fn runRounds(self: *Self, task: *Task, index: usize, io: std.Io, comptime policy: WaitPolicy) void {
             const word = &self.publication.token;
             var seen: u32 = 0;
             while (true) {
@@ -186,11 +159,6 @@ pub fn Team(comptime Ctx: type) type {
                         // whichever worker reaches it first.
                         if (word.cmpxchgWeak(token, token - 1, .acquire, .monotonic) != null) continue;
                         lane = (tag & width_mask) - 1;
-                        if (relay and lane != 0) {
-                            const armed = &self.on_demand.?.relay;
-                            if (armed.load(.monotonic) and armed.swap(false, .monotonic))
-                                task.worker.pool.wakePendingTeamWorkers();
-                        }
                     } else if (tag == ticket_bit or index >= tag) {
                         seen = generation;
                         continue;
@@ -243,13 +211,7 @@ pub fn Team(comptime Ctx: type) type {
         }
 
         fn publish(self: *Self, token: u32, wake_limit: usize, adaptive_width: usize) bool {
-            if (self.wait_policy == .adaptive) {
-                if (adaptive_width != 0) {
-                    if (self.on_demand) |startup|
-                        return self.publishOnDemand(token, adaptive_width, startup);
-                }
-                return self.publishAdaptive(token, adaptive_width, false);
-            }
+            if (self.wait_policy == .adaptive) return self.publishAdaptive(token, adaptive_width);
             const word = &self.publication.token;
             word.store(token, .release);
             if (self.wait_policy == .passive) {
@@ -258,22 +220,12 @@ pub fn Team(comptime Ctx: type) type {
             return false;
         }
 
-        noinline fn publishOnDemand(self: *Self, token: u32, width: usize, startup: *OnDemand) bool {
-            const starting = startup.needsTickets(&self.ready);
-            const assist = self.publishAdaptive(token, width, starting);
-            if (startup.phase == .first_round) {
-                startup.phase = .admitting;
-                self.caller.pool.wakeFirstTeamWorker();
-            }
-            return assist;
-        }
-
-        inline fn publishAdaptive(self: *Self, token: u32, width: usize, starting: bool) bool {
+        inline fn publishAdaptive(self: *Self, token: u32, width: usize) bool {
             const word = &self.publication.token;
             var old = word.load(.monotonic);
             while (true) {
                 const parked = old & parked_bit != 0;
-                const use_tickets = (parked or starting) and width != 0;
+                const use_tickets = parked and width != 0;
                 const next = if (use_tickets)
                     (token & generation_mask) | ticket_bit | @as(u32, @intCast(width))
                 else
@@ -323,25 +275,6 @@ pub fn Team(comptime Ctx: type) type {
             }
         }
 
-        /// Return the physical lanes that can acknowledge a fence, or null
-        /// when every logical lane already has a worker.
-        fn sealOnDemand(self: *Self, startup: *OnDemand) ?usize {
-            switch (startup.phase) {
-                .full => return null,
-                .sealed => |mask| return mask,
-                .first_round, .admitting => {
-                    const mask = self.caller.pool.sealTeam(self.background_lanes);
-                    startup.relay.store(false, .monotonic);
-                    if (@popCount(mask) == self.background_lanes) {
-                        startup.phase = .full;
-                        return null;
-                    }
-                    startup.phase = .{ .sealed = mask };
-                    return mask;
-                },
-            }
-        }
-
         fn nextGeneration(self: *Self) u32 {
             const next = self.generation + generation_step;
             if (next == first_fence) return self.wrapGenerations();
@@ -355,23 +288,8 @@ pub fn Team(comptime Ctx: type) type {
             // can repeat. Fences alternate because inactive slots may
             // still contain the previous fence's acknowledgment.
             const fence = self.next_fence;
-            const admitted = if (self.on_demand) |startup| self.sealOnDemand(startup) else null;
             _ = self.publish(fence | ticket_bit, self.background_lanes, 0);
-            if (admitted) |mask| {
-                const io = self.caller.pool.io;
-                for (self.completions[0..self.background_lanes], 0..) |*slot, lane| {
-                    const bit = @as(usize, 1) << @intCast(lane);
-                    if (mask & bit != 0) {
-                        awaitEpoch(&slot.epoch, fence, io, false);
-                    } else {
-                        // Tickets can reuse this logical slot as soon as
-                        // the generation wraps.
-                        slot.epoch.store(fence, .monotonic);
-                    }
-                }
-            } else {
-                self.awaitCompletion(fence, self.background_lanes, self.wait_policy == .passive);
-            }
+            self.awaitCompletion(fence, self.background_lanes, self.wait_policy == .passive);
             self.next_fence = if (fence == first_fence) second_fence else first_fence;
             self.generation = generation_step;
             return generation_step;
@@ -387,6 +305,14 @@ pub fn Team(comptime Ctx: type) type {
                     self.dispatchActive(task, context, lanes - 1, run);
                     return;
                 }
+            }
+            if (self.pooled_adaptive) {
+                const pool = self.caller.pool;
+                const width = lanes - 1;
+                const round = pool.adaptive_team.publish(width, self.background_lanes, context, run);
+                if (round.tickets) pool.wakeAdaptiveTeam(1);
+                pool.adaptive_team.assist(task, width, round, context, run, pool.io);
+                return;
             }
             const generation = self.nextGeneration();
             const background = lanes - 1;
@@ -492,7 +418,7 @@ pub fn withTeam(
                 .ready = &team.ready,
                 .warm_spins = scope_spins * 4,
             };
-            if (pool.kickstartTeam(caller, requested, &work, false)) |cold| {
+            if (pool.kickstartTeam(caller, requested, &work)) |cold| {
                 team.expected = requested;
                 for (team.completions[0 .. requested + 1]) |*slot| slot.epoch = .init(0);
                 if (cold != 0) waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns, options.wait_policy);
@@ -575,27 +501,9 @@ noinline fn tryWithOnDemand(
 ) ?struct { result: @typeInfo(@TypeOf(body)).@"fn".return_type.? } {
     const pool = caller.pool;
     const T = Team(@TypeOf(pool.*).Context);
-    var team = T{ .caller = caller, .wait_policy = .adaptive };
-    const work = T.PoolType.TeamWork{
-        .context = @ptrCast(&team),
-        .run = T.onDemandWorker,
-        .ready = &team.ready,
-        .warm_spins = 0,
-    };
-    const cold = pool.kickstartTeam(caller, requested, &work, true) orelse return null;
-    var startup = OnDemand{
-        .phase = if (cold == 0) .full else .first_round,
-        .relay = .init(cold != 0),
-    };
-    team.on_demand = &startup;
-    team.expected = requested;
-    team.background_lanes = requested;
-    for (team.completions[0 .. requested + 1]) |*slot| slot.epoch = .init(0);
-    defer {
-        _ = team.sealOnDemand(&startup);
-        _ = team.publish(stop_generation | ticket_bit, requested, 0);
-        pool.joinTeamHandoff(scope_spins);
-    }
+    if (!pool.openAdaptiveTeam(caller, requested)) return null;
+    defer pool.closeAdaptiveTeam();
+    var team = T{ .caller = caller, .wait_policy = .adaptive, .pooled_adaptive = true, .background_lanes = requested };
     return .{ .result = body(&team, shared) };
 }
 
@@ -659,7 +567,7 @@ test "scoped teams preserve results and errors across worker counts" {
     }
 }
 
-test "on-demand admission closes a scope with no round and drains generation fences" {
+test "on-demand scopes release their reservation after an empty body, an error, and repeated rounds" {
     const api = @import("../parallel.zig");
     const Check = struct {
         fn returnNull(_: *Team(void), calls: *usize) ?u8 {
@@ -668,7 +576,7 @@ test "on-demand admission closes a scope with no round and drains generation fen
         }
 
         fn abort(team: *Team(void), _: void) anyerror!void {
-            try std.testing.expect(team.on_demand != null);
+            try std.testing.expect(team.pooled_adaptive);
             try std.testing.expectEqual(@as(usize, 4), team.laneCount());
             return error.Stop;
         }
@@ -681,13 +589,9 @@ test "on-demand admission closes a scope with no round and drains generation fen
             return a + b;
         }
 
-        fn crossFence(team: *Team(void), _: void) anyerror!void {
-            try std.testing.expect(team.on_demand != null);
+        fn repeatRounds(team: *Team(void), _: void) anyerror!void {
+            try std.testing.expect(team.pooled_adaptive);
             for (0..4) |round| {
-                team.generation = first_fence - generation_step;
-                for (team.completions[0..team.background_lanes]) |*slot|
-                    slot.epoch.store(generation_step, .monotonic);
-                const fence = team.next_fence;
                 const narrow = round % 2 == 0;
                 const value = try api.parallelFoldInfallible(team, usize, {}, 128, .{
                     .serial_threshold = 0,
@@ -696,11 +600,7 @@ test "on-demand admission closes a scope with no round and drains generation fen
                     .schedule = .static,
                 }, 0, map, add);
                 try std.testing.expectEqual(@as(usize, 8128), value);
-                try std.testing.expectEqual(generation_step, team.generation);
                 try std.testing.expectEqual(@as(usize, 4), team.laneCount());
-                if (narrow) for (team.completions[1..team.background_lanes]) |*slot| {
-                    try std.testing.expectEqual(fence, slot.epoch.load(.acquire));
-                };
             }
         }
     };
@@ -723,8 +623,8 @@ test "on-demand admission closes a scope with no round and drains generation fen
     for (0..3) |_| {
         try std.testing.expectError(error.Stop, withTeam(caller, options, {}, Check.abort));
         try std.testing.expect(!pool.team_reserved);
-        try std.testing.expectEqual(@as(usize, 0), pool.team_handoff.remaining());
-        try withTeam(caller, options, {}, Check.crossFence);
+        try std.testing.expect(!pool.adaptive_team.isOpen());
+        try withTeam(caller, options, {}, Check.repeatRounds);
     }
 }
 

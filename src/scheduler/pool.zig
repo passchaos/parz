@@ -19,6 +19,7 @@ const deinitContext = @import("context.zig").deinitContext;
 const Scratch = @import("../parallel/scratch.zig").Scratch;
 const team_handoff_mod = @import("team_handoff.zig");
 const active_team_mod = @import("active_team.zig");
+const adaptive_team_mod = @import("adaptive_team.zig");
 const supports_background_threads = !builtin.single_threaded and !builtin.cpu.arch.isWasm();
 
 /// Requests and successful assignments recorded when a background lane starts.
@@ -39,8 +40,10 @@ pub fn Pool(comptime Ctx: type) type {
         pub const TaskType = Task(Ctx);
         pub const FutureType = Future;
         pub const TeamWork = team_handoff_mod.Work;
+        pub const TeamResult = adaptive_team_mod.Result;
         pub const max_active_workers = active_team_mod.max_workers;
         const ActiveTeam = active_team_mod.ActiveTeam(Task(Ctx));
+        const AdaptiveTeam = adaptive_team_mod.AdaptiveTeam(Task(Ctx));
 
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -103,6 +106,7 @@ pub fn Pool(comptime Ctx: type) type {
         placements: []WorkerPlacement,
         team_handoff: team_handoff_mod.Handoff = .{},
         active_team: ActiveTeam,
+        adaptive_team: AdaptiveTeam,
         /// Protected by the pool mutex.
         team_reserved: bool = false,
 
@@ -159,6 +163,10 @@ pub fn Pool(comptime Ctx: type) type {
             const active_completions = try allocator.alloc(ActiveTeam.Completion, if (team_capacity < 2) 0 else team_capacity);
             errdefer allocator.free(active_completions);
             @memset(active_completions, .{});
+            const adaptive_capacity = @min(background_count, execute_states.len, adaptive_team_mod.max_workers);
+            const adaptive_completions = try allocator.alloc(AdaptiveTeam.Completion, if (adaptive_capacity < 2) 0 else adaptive_capacity + 1);
+            errdefer allocator.free(adaptive_completions);
+            @memset(adaptive_completions, .{});
             const dispatch_scratch_bytes = options.dispatch_scratch_count *| options.dispatch_scratch_bytes;
             const dispatch_scratch_buffers = try allocator.alignedAlloc(u8, .fromByteUnits(64), dispatch_scratch_bytes);
             errdefer allocator.free(dispatch_scratch_buffers);
@@ -225,6 +233,7 @@ pub fn Pool(comptime Ctx: type) type {
                 .pinned_cpus = pinned_cpus,
                 .execute_states = execute_states,
                 .active_team = .{ .completions = active_completions },
+                .adaptive_team = .{ .completions = adaptive_completions },
                 .execute_free = if (execute_states.len != 0) 0 else no_execute_state,
                 .execute_free_count = .init(execute_states.len),
                 .dispatch_scratch_buffers = dispatch_scratch_buffers,
@@ -347,6 +356,7 @@ pub fn Pool(comptime Ctx: type) type {
             if (self.pinned_cpus.len != 0) self.allocator.free(self.pinned_cpus);
             if (self.execute_states.len != 0) self.allocator.free(self.execute_states);
             self.allocator.free(self.active_team.completions);
+            self.allocator.free(self.adaptive_team.completions);
             if (self.dispatch_scratch_buffers.len != 0) self.allocator.free(self.dispatch_scratch_buffers);
             if (self.dispatch_scratch.len != 0) self.allocator.free(self.dispatch_scratch);
             self.ready_owners.deinit();
@@ -501,8 +511,7 @@ pub fn Pool(comptime Ctx: type) type {
         }
 
         inline fn advanceReadyEpoch(self: *Self) void {
-            const epoch = self.ready_epoch.load(.monotonic);
-            self.ready_epoch.store(epoch +% 1, .release);
+            _ = self.ready_epoch.fetchAdd(1, .release);
         }
 
         /// Reclaim a job that is still queued in the owner's shared list.
@@ -634,7 +643,7 @@ pub fn Pool(comptime Ctx: type) type {
 
             const free = self.execute_free_count.load(.monotonic) - self.team_execute_count;
 
-            const reserved_lanes = if (self.team_reserved and self.active_team.holdsReservation())
+            const reserved_lanes = if (self.team_reserved and (self.active_team.holdsReservation() or self.adaptive_team.isOpen()))
                 self.team_execute_count
             else
                 self.team_handoff.remaining();
@@ -651,19 +660,13 @@ pub fn Pool(comptime Ctx: type) type {
 
         /// Reserve the entire idle pool and return the number of lanes that
         /// still need to claim an assignment. Existing queued work has priority.
-        pub fn kickstartTeam(self: *Self, owner: *Worker(Ctx), count: usize, work: *const TeamWork, comptime defer_wake: bool) ?usize {
+        pub fn kickstartTeam(self: *Self, owner: *Worker(Ctx), count: usize, work: *const TeamWork) ?usize {
             if (count != self.spawned_background or count < 2 or count > team_handoff_mod.max_workers) return null;
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             if (!self.reserveTeamLocked(owner, count)) return null;
             const cold = self.team_handoff.publish(work, count);
-            if (defer_wake) {
-                // A worker between registering and waiting has to see that
-                // work is available even if the first wake precedes its wait.
-                if (cold != 0) self.advanceReadyEpoch();
-            } else {
-                self.wakeWorkersLocked(cold);
-            }
+            self.wakeWorkersLocked(cold);
             return cold;
         }
 
@@ -714,14 +717,32 @@ pub fn Pool(comptime Ctx: type) type {
             self.team_reserved = false;
         }
 
-        /// The deferred assignment has already advanced the readiness epoch.
-        pub fn wakeFirstTeamWorker(self: *Self) void {
-            if (self.idle_workers.load(.monotonic) != 0)
-                self.io.futexWake(u32, &self.ready_epoch.raw, 1);
+        pub fn openAdaptiveTeam(self: *Self, owner: *Worker(Ctx), count: usize) bool {
+            if (count != self.spawned_background or count < 2 or count >= self.adaptive_team.completions.len) return false;
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (!self.reserveTeamLocked(owner, count)) return false;
+            self.adaptive_team.open();
+            return true;
         }
 
-        pub fn wakePendingTeamWorkers(self: *Self) void {
-            self.io.futexWake(u32, &self.ready_epoch.raw, self.team_handoff.pendingCount());
+        pub fn closeAdaptiveTeam(self: *Self) void {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.adaptive_team.close();
+            self.returnTeamStatesLocked(self.team_execute_count);
+            self.team_reserved = false;
+        }
+
+        pub fn wakeAdaptiveTeam(self: *Self, limit: u32) void {
+            self.advanceReadyEpoch();
+            self.relayAdaptiveTeam(limit);
+        }
+
+        pub fn relayAdaptiveTeam(self: *Self, limit: u32) void {
+            const idle = self.idle_workers.load(.monotonic);
+            if (limit != 0 and idle != 0)
+                self.io.futexWake(u32, &self.ready_epoch.raw, @intCast(@min(limit, idle)));
         }
 
         pub fn sealTeam(self: *Self, count: usize) usize {
@@ -782,6 +803,7 @@ pub fn Pool(comptime Ctx: type) type {
 
             const bit = team_handoff_mod.Handoff.workerBit(w.index);
             var warm_assignment: ?*const TeamWork = null;
+            var seen_adaptive: u32 = 0;
             while (true) {
                 if (self.active_team.enlist(bit)) |enrolled| {
                     if (enrolled == active_team_mod.workerMask(self.spawned_background))
@@ -802,23 +824,34 @@ pub fn Pool(comptime Ctx: type) type {
                     continue;
                 }
 
+                if (self.adaptive_team.enlist(seen_adaptive)) |entry| {
+                    var task = w.beginFlat();
+                    seen_adaptive = self.adaptive_team.runWorker(&task, w.index, entry, self);
+                    continue;
+                }
+
                 self.mutex.lockUncancelable(self.io);
                 if (self.is_stopping.load(.monotonic)) {
                     self.mutex.unlock(self.io);
                     return;
                 }
-                // Assignment may have raced the unlocked claim.
-                if (self.team_handoff.hasAssignment(bit) or self.active_team.accepts(bit)) {
+                // A publisher can advance the epoch without this mutex.
+                // Read it before checking for an assignment so that a
+                // racing publication either appears here or breaks the wait.
+                const epoch = self.ready_epoch.load(.acquire);
+                const adaptive_status = self.adaptive_team.workerStatus(seen_adaptive);
+                if (self.team_handoff.hasAssignment(bit) or self.active_team.accepts(bit) or adaptive_status == .ready) {
                     self.mutex.unlock(self.io);
                     continue;
                 }
-                if (self.popReadyJob()) |job| {
-                    self.mutex.unlock(self.io);
-                    w.executeJob(job);
-                    continue;
+                if (adaptive_status == .closed) {
+                    if (self.popReadyJob()) |job| {
+                        self.mutex.unlock(self.io);
+                        w.executeJob(job);
+                        continue;
+                    }
                 }
 
-                const epoch = self.ready_epoch.load(.monotonic);
                 _ = self.idle_workers.fetchAdd(1, .monotonic);
                 self.mutex.unlock(self.io);
                 self.io.futexWaitUncancelable(u32, &self.ready_epoch.raw, epoch);
@@ -1242,4 +1275,5 @@ test "multiple capacity returns wake blocked peers before any state is consumed"
 test {
     _ = active_team_mod;
     _ = team_handoff_mod;
+    _ = adaptive_team_mod;
 }
