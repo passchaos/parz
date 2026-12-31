@@ -17,6 +17,7 @@ const heartbeat_pacing = @import("../core.zig").heartbeat_pacing;
 const initContext = @import("context.zig").initContext;
 const deinitContext = @import("context.zig").deinitContext;
 const Scratch = @import("../parallel/scratch.zig").Scratch;
+const team_handoff_mod = @import("team_handoff.zig");
 const supports_background_threads = !builtin.single_threaded and !builtin.cpu.arch.isWasm();
 
 /// Requests and successful assignments recorded when a background lane starts.
@@ -36,13 +37,14 @@ pub fn Pool(comptime Ctx: type) type {
         pub const WorkerType = Worker(Ctx);
         pub const TaskType = Task(Ctx);
         pub const FutureType = Future;
+        pub const TeamWork = team_handoff_mod.Work;
 
         allocator: std.mem.Allocator,
         io: std.Io,
         options: OptionsType,
 
         mutex: std.Io.Mutex = .init,
-        job_ready: std.Io.Condition = .init,
+        ready_epoch: std.atomic.Value(u32) = .init(0),
         heartbeat_ready: std.Io.Condition = .init,
         /// Caller slots are claimed and released with atomics, so a flat call
         /// in the default heartbeat mode never takes the pool mutex. Parking
@@ -82,6 +84,8 @@ pub fn Pool(comptime Ctx: type) type {
         execute_free: usize,
         /// Protected by execute_free_lock, like the list head.
         execute_free_count: usize,
+        /// Capacity held by the direct team while it owns background lanes.
+        team_execute_count: usize = 0,
         /// Pool-owned dispatch scratch for high-chunk flat calls. Each object
         /// is exclusive while acquired; nested/concurrent calls fall back.
         dispatch_scratch_buffers: []align(64) u8,
@@ -93,6 +97,9 @@ pub fn Pool(comptime Ctx: type) type {
         ready_owners: ReadyOwners,
         execute_state_pressure: std.atomic.Value(bool) = .init(false),
         placements: []WorkerPlacement,
+        team_handoff: team_handoff_mod.Handoff = .{},
+        /// Protected by the pool mutex.
+        team_reserved: bool = false,
 
         pub fn init(
             allocator: std.mem.Allocator,
@@ -303,7 +310,7 @@ pub fn Pool(comptime Ctx: type) type {
             if (supports_background_threads and self.started and self.spawned_background != 0) {
                 self.mutex.lockUncancelable(self.io);
                 self.is_stopping.store(true, .release);
-                self.job_ready.broadcast(self.io);
+                self.wakeWorkersLocked(self.spawned_background);
                 self.heartbeat_ready.broadcast(self.io);
                 self.heartbeat_tick.set(self.io);
                 self.mutex.unlock(self.io);
@@ -449,7 +456,7 @@ pub fn Pool(comptime Ctx: type) type {
             defer self.mutex.unlock(self.io);
 
             const shared = self.shareManyLocked(owner, max);
-            if (shared != 0) self.wakeSharedLocked(shared, self.idle_workers.load(.monotonic));
+            self.wakeWorkersLocked(shared);
         }
 
         inline fn shareManyLocked(self: *Self, owner: *Worker(Ctx), max: usize) usize {
@@ -466,18 +473,20 @@ pub fn Pool(comptime Ctx: type) type {
             return shared;
         }
 
-        inline fn wakeSharedLocked(self: *Self, shared: usize, idle: usize) void {
-            // When the batch can occupy every idle lane, one broadcast replaces
-            // one futex wake per job. Smaller batches keep per-job signals so
-            // lanes without work are not woken. The count is stable while the
-            // pool mutex is held: workers enter and leave idle under it too.
-            if (shared > 1 and shared >= idle) {
-                self.job_ready.broadcast(self.io);
+        inline fn wakeWorkersLocked(self: *Self, limit: usize) void {
+            if (limit == 0) return;
+            // Idle workers register under this mutex before releasing it to
+            // wait. Advance the epoch even if every worker is still polling.
+            const epoch = self.ready_epoch.load(.monotonic);
+            self.ready_epoch.store(epoch +% 1, .release);
+            const idle = self.idle_workers.load(.monotonic);
+            if (idle == 0) return;
+            if (builtin.os.tag == .linux or limit == 1 or limit >= idle) {
+                self.io.futexWake(u32, &self.ready_epoch.raw, @intCast(@min(limit, idle)));
             } else {
-                var i: usize = 0;
-                while (i < shared) : (i += 1) {
-                    self.job_ready.signal(self.io);
-                }
+                // Some platforms implement a count greater than one as a
+                // broadcast. Keep partial publications targeted there.
+                for (0..limit) |_| self.io.futexWake(u32, &self.ready_epoch.raw, 1);
             }
         }
 
@@ -508,11 +517,11 @@ pub fn Pool(comptime Ctx: type) type {
             self.pushExecuteState(state);
             // Normal joins already have capacity and publication's wake-ups.
             // Only actual state exhaustion needs the pool mutex for the wake.
-            if (self.execute_state_pressure.load(.monotonic) and self.idle_workers.load(.monotonic) != 0) {
+            if (self.execute_state_pressure.load(.monotonic)) {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
                 if (self.execute_state_pressure.load(.monotonic) and self.ready_owners.head != null)
-                    self.job_ready.signal(self.io);
+                    self.wakeWorkersLocked(1);
             }
         }
 
@@ -538,12 +547,11 @@ pub fn Pool(comptime Ctx: type) type {
         fn acquireExecuteState(self: *Self) ?*ExecuteState {
             self.lockExecuteFree();
             defer self.unlockExecuteFree();
-            const index = self.execute_free;
-            if (index == no_execute_state) {
+            if (self.execute_free_count == self.team_execute_count) {
                 self.execute_state_pressure.store(true, .monotonic);
                 return null;
             }
-            const state = &self.execute_states[index];
+            const state = &self.execute_states[self.execute_free];
             self.execute_free = state.next_free;
             self.execute_free_count -= 1;
             state.io = self.io;
@@ -556,7 +564,7 @@ pub fn Pool(comptime Ctx: type) type {
         fn releaseExecuteStateLocked(self: *Self, state: *ExecuteState) void {
             self.pushExecuteState(state);
             if (self.execute_state_pressure.load(.monotonic) and self.ready_owners.head != null and self.idle_workers.load(.monotonic) != 0)
-                self.job_ready.signal(self.io);
+                self.wakeWorkersLocked(1);
         }
 
         /// Pick one shared job. Called with the pool mutex held.
@@ -609,10 +617,10 @@ pub fn Pool(comptime Ctx: type) type {
             defer self.mutex.unlock(self.io);
 
             self.lockExecuteFree();
-            const free = self.execute_free_count;
+            const free = self.execute_free_count - self.team_execute_count;
             self.unlockExecuteFree();
 
-            const idle = self.idle_workers.load(.monotonic);
+            const idle = @min(self.idle_workers.load(.monotonic), self.spawned_background -| self.team_handoff.remaining());
             const held = self.execute_states.len - free;
             // A joined job has returned its state. Its worker may still be
             // returning to the scheduler and not yet counted as idle.
@@ -620,7 +628,57 @@ pub fn Pool(comptime Ctx: type) type {
             const available = self.unreservedCapacity(@min(workers_available, free));
             const shared = self.shareManyLocked(owner, @min(max, available));
             published.* = shared;
-            self.wakeSharedLocked(shared, idle);
+            self.wakeWorkersLocked(shared);
+        }
+
+        /// Reserve the entire idle pool at an explicit scoped kickstart.
+        /// Already offered jobs and existing execution reservations take priority.
+        pub fn kickstartTeam(self: *Self, owner: *Worker(Ctx), count: usize, work: *const TeamWork, offered: *usize) bool {
+            if (count != self.spawned_background or count < 2 or count > team_handoff_mod.max_workers) return false;
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.team_reserved or self.ready_owners.head != null or self.is_stopping.load(.monotonic) or
+                !owner.active.load(.monotonic) or !owner.job_head.isTail() or !owner.shared_head.isTail())
+                return false;
+
+            self.lockExecuteFree();
+            if (self.execute_free_count != self.execute_states.len or count > self.execute_free_count) {
+                self.unlockExecuteFree();
+                return false;
+            }
+            self.team_execute_count = count;
+            self.unlockExecuteFree();
+            self.team_reserved = true;
+            offered.* = count;
+            self.team_handoff.publish(work, count);
+            self.wakeWorkersLocked(count);
+            return true;
+        }
+
+        pub fn withdrawTeam(self: *Self) void {
+            const withdrawn = self.team_handoff.takePending();
+            if (withdrawn == 0) return;
+            self.team_handoff.complete(self.io, withdrawn);
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.returnTeamStatesLocked(withdrawn);
+        }
+
+        pub fn joinTeamHandoff(self: *Self, spins: usize) void {
+            self.team_handoff.wait(self.io, spins);
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.returnTeamStatesLocked(self.team_execute_count);
+            self.team_reserved = false;
+        }
+
+        fn returnTeamStatesLocked(self: *Self, count: usize) void {
+            if (count == 0) return;
+            self.lockExecuteFree();
+            self.team_execute_count -= count;
+            self.unlockExecuteFree();
+
+            if (self.ready_owners.head != null) self.wakeWorkersLocked(count);
         }
 
         fn placeWorker(self: *Self, index: usize) void {
@@ -646,20 +704,47 @@ pub fn Pool(comptime Ctx: type) type {
         fn backgroundWorker(self: *Self, w: *Worker(Ctx)) void {
             self.placeWorker(w.index);
             self.workers_ready.post(self.io);
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
 
+            const bit = team_handoff_mod.Handoff.workerBit(w.index);
+            var warm_spins: usize = 0;
+            var observed_epoch: u32 = 0;
             while (true) {
-                if (self.is_stopping.load(.monotonic)) break;
+                while (warm_spins != 0 and !self.team_handoff.hasAssignment(bit) and
+                    self.ready_epoch.load(.monotonic) == observed_epoch) : (warm_spins -= 1)
+                {
+                    std.atomic.spinLoopHint();
+                }
+                if (self.team_handoff.claim(bit)) |work| {
+                    warm_spins = work.warm_spins;
+                    var task = w.beginFlat();
+                    work.run(@ptrCast(&task), work.context);
+                    observed_epoch = self.ready_epoch.load(.monotonic);
+                    // No scope-owned data is used after completion.
+                    self.team_handoff.complete(self.io, 1);
+                    continue;
+                }
+                warm_spins = 0;
+
+                self.mutex.lockUncancelable(self.io);
+                if (self.is_stopping.load(.monotonic)) {
+                    self.mutex.unlock(self.io);
+                    return;
+                }
+                // Assignment may have raced the unlocked claim.
+                if (self.team_handoff.hasAssignment(bit)) {
+                    self.mutex.unlock(self.io);
+                    continue;
+                }
                 if (self.popReadyJob()) |job| {
                     self.mutex.unlock(self.io);
                     w.executeJob(job);
-                    self.mutex.lockUncancelable(self.io);
                     continue;
                 }
 
+                const epoch = self.ready_epoch.load(.monotonic);
                 _ = self.idle_workers.fetchAdd(1, .monotonic);
-                self.job_ready.waitUncancelable(self.io, &self.mutex);
+                self.mutex.unlock(self.io);
+                self.io.futexWaitUncancelable(u32, &self.ready_epoch.raw, epoch);
                 _ = self.idle_workers.fetchSub(1, .monotonic);
             }
         }

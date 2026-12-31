@@ -1,0 +1,479 @@
+diff --git a/src/parallel/team.zig b/src/parallel/team.zig
+index a1c8375..00a6a65 100644
+--- a/src/parallel/team.zig
++++ b/src/parallel/team.zig
+@@ -1,5 +1,5 @@
+ //! A scoped team for repeated flat dispatch. Each background lane enters the
+-//! scope through the ordinary kickstart protocol and keeps its own context.
++//! scope through explicit kickstart and keeps its own context.
+ const std = @import("std");
+ const builtin = @import("builtin");
+ const core = @import("../core.zig");
+@@ -104,6 +104,10 @@ pub fn Team(comptime Ctx: type) type {
+             return null;
+         }
+
++        fn directWorker(raw_task: *anyopaque, raw_team: *anyopaque) void {
++            workerLoop(@ptrCast(@alignCast(raw_task)), @ptrCast(@alignCast(raw_team)));
++        }
++
+         fn workerLoop(task: *Task, self: *Self) void {
+             const index = self.joinTeam() orelse return;
+             const io = self.caller.pool.io;
+@@ -339,6 +343,23 @@ pub fn withTeam(
+     var team = T{ .caller = caller, .wait_policy = options.wait_policy };
+     if (requested == 0) return body(&team, shared);
+
++    const work = T.PoolType.TeamWork{
++        .context = @ptrCast(&team),
++        .run = T.directWorker,
++        .warm_spins = if (options.wait_policy == .active) scope_spins * 4 else 0,
++    };
++    if (options.startup_timeout_ns != 0 and pool.kickstartTeam(caller, requested, &work, &team.expected)) {
++        for (team.completions[0 .. team.expected + 1]) |*slot| slot.epoch = .init(0);
++        waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns, options.wait_policy);
++        team.background_lanes = team.joined.fetchOr(sealed, .acq_rel);
++        if (team.background_lanes != team.expected) pool.withdrawTeam(team.expected);
++        defer {
++            if (team.background_lanes != 0) _ = team.publish(stop_generation | ticket_bit, team.background_lanes, 0);
++            pool.joinTeamHandoff(if (options.wait_policy == .passive) 0 else scope_spins);
++        }
++        return body(&team, shared);
++    }
++
+     var task = caller.beginFlat();
+     var jobs: [max_lanes - 1]T.Future = undefined;
+     for (jobs[0..requested]) |*job| job.initFork(&task, T.workerLoop, &team);
+@@ -771,3 +792,93 @@ test "scoped team keeps ordered results when a combine runs another fold" {
+         try withTeam(caller, .{ .startup_timeout_ns = std.time.ns_per_s }, {}, Check.run);
+     }
+ }
++
++test "direct team holds its reservation against a concurrent caller" {
++    const api = @import("../parallel.zig");
++    const P = core.Pool(void);
++    const W = core.Worker(void);
++    const Check = struct {
++        pool: *P,
++        entered: std.Io.Event = .unset,
++        peer_done: std.Io.Event = .unset,
++        peer_failure: ?anyerror = null,
++
++        fn sum(_: *W, _: void, index: usize) usize {
++            return index;
++        }
++
++        fn add(a: usize, b: usize) usize {
++            return a + b;
++        }
++
++        fn fold(team: *Team(void)) !void {
++            const result = try api.parallelFoldInfallible(team, usize, {}, 128, .{
++                .serial_threshold = 0,
++                .schedule = .static,
++                .chunks_per_worker = 1,
++            }, 0, sum, add);
++            try std.testing.expectEqual(@as(usize, 8128), result);
++        }
++
++        fn primary(team: *Team(void), self: *@This()) anyerror!void {
++            const io = self.pool.io;
++            defer {
++                self.entered.set(io);
++                self.peer_done.waitUncancelable(io);
++            }
++            try std.testing.expect(self.pool.team_reserved);
++            try std.testing.expectEqual(@as(usize, 4), team.laneCount());
++            try fold(team);
++            return error.Stop;
++        }
++
++        fn checkPeer(team: *Team(void), _: void) anyerror!void {
++            try std.testing.expectEqual(@as(usize, 1), team.laneCount());
++            try fold(team);
++        }
++
++        fn runPeer(self: *@This()) void {
++            const io = self.pool.io;
++            defer self.peer_done.set(io);
++            const caller = self.pool.claimFlatCaller() orelse {
++                self.peer_failure = error.NoCaller;
++                return;
++            };
++            defer self.pool.releaseCaller(caller);
++            self.entered.waitUncancelable(io);
++            withTeam(caller, .{}, {}, checkPeer) catch |err| {
++                self.peer_failure = err;
++            };
++        }
++
++        fn checkRestored(team: *Team(void), _: void) anyerror!void {
++            try std.testing.expect(team.caller.pool.team_reserved);
++            try std.testing.expectEqual(@as(usize, 4), team.laneCount());
++            try fold(team);
++        }
++    };
++
++    var pool = try P.init(std.testing.allocator, std.testing.io, .{
++        .workers = 3,
++        .max_workers = 3,
++        .max_execute_states = 3,
++        .max_callers = 2,
++    });
++    defer pool.deinit();
++    try pool.start();
++    if (pool.parallelWorkerCount() != 4) return error.SkipZigTest;
++    const caller = pool.claimFlatCaller().?;
++    defer pool.releaseCaller(caller);
++
++    var check = Check{ .pool = &pool };
++    const peer = try std.Thread.spawn(.{}, Check.runPeer, .{&check});
++    const result = withTeam(caller, .{ .wait_policy = .active, .startup_timeout_ns = std.time.ns_per_s }, &check, Check.primary);
++    check.entered.set(pool.io);
++    peer.join();
++    if (check.peer_failure) |err| return err;
++    try std.testing.expectError(error.Stop, result);
++
++    for (0..4) |_| {
++        try withTeam(caller, .{ .wait_policy = .adaptive, .startup_timeout_ns = std.time.ns_per_s }, {}, Check.checkRestored);
++    }
++}
+diff --git a/src/scheduler/pool.zig b/src/scheduler/pool.zig
+index 0446378..5eddf2f 100644
+--- a/src/scheduler/pool.zig
++++ b/src/scheduler/pool.zig
+@@ -17,6 +17,7 @@ const heartbeat_pacing = @import("../core.zig").heartbeat_pacing;
+ const initContext = @import("context.zig").initContext;
+ const deinitContext = @import("context.zig").deinitContext;
+ const Scratch = @import("../parallel/scratch.zig").Scratch;
++const team_handoff_mod = @import("team_handoff.zig");
+ const supports_background_threads = !builtin.single_threaded and !builtin.cpu.arch.isWasm();
+
+ /// Requests and successful assignments recorded when a background lane starts.
+@@ -36,13 +37,14 @@ pub fn Pool(comptime Ctx: type) type {
+         pub const WorkerType = Worker(Ctx);
+         pub const TaskType = Task(Ctx);
+         pub const FutureType = Future;
++        pub const TeamWork = team_handoff_mod.Work;
+
+         allocator: std.mem.Allocator,
+         io: std.Io,
+         options: OptionsType,
+
+         mutex: std.Io.Mutex = .init,
+-        job_ready: std.Io.Condition = .init,
++        ready_epoch: std.atomic.Value(u32) = .init(0),
+         heartbeat_ready: std.Io.Condition = .init,
+         /// Caller slots are claimed and released with atomics, so a flat call
+         /// in the default heartbeat mode never takes the pool mutex. Parking
+@@ -93,6 +95,11 @@ pub fn Pool(comptime Ctx: type) type {
+         ready_owners: ReadyOwners,
+         execute_state_pressure: std.atomic.Value(bool) = .init(false),
+         placements: []WorkerPlacement,
++        team_handoff: team_handoff_mod.Handoff = .{},
++        /// The detached free-list prefix remains reserved until scope exit.
++        team_reserved: bool = false,
++        team_state_head: usize = no_execute_state,
++        team_states: usize = 0,
+
+         pub fn init(
+             allocator: std.mem.Allocator,
+@@ -303,7 +310,7 @@ pub fn Pool(comptime Ctx: type) type {
+             if (supports_background_threads and self.started and self.spawned_background != 0) {
+                 self.mutex.lockUncancelable(self.io);
+                 self.is_stopping.store(true, .release);
+-                self.job_ready.broadcast(self.io);
++                self.wakeWorkersLocked(self.spawned_background);
+                 self.heartbeat_ready.broadcast(self.io);
+                 self.heartbeat_tick.set(self.io);
+                 self.mutex.unlock(self.io);
+@@ -449,7 +456,7 @@ pub fn Pool(comptime Ctx: type) type {
+             defer self.mutex.unlock(self.io);
+
+             const shared = self.shareManyLocked(owner, max);
+-            if (shared != 0) self.wakeSharedLocked(shared, self.idle_workers.load(.monotonic));
++            self.wakeWorkersLocked(shared);
+         }
+
+         inline fn shareManyLocked(self: *Self, owner: *Worker(Ctx), max: usize) usize {
+@@ -466,19 +473,14 @@ pub fn Pool(comptime Ctx: type) type {
+             return shared;
+         }
+
+-        inline fn wakeSharedLocked(self: *Self, shared: usize, idle: usize) void {
+-            // When the batch can occupy every idle lane, one broadcast replaces
+-            // one futex wake per job. Smaller batches keep per-job signals so
+-            // lanes without work are not woken. The count is stable while the
+-            // pool mutex is held: workers enter and leave idle under it too.
+-            if (shared > 1 and shared >= idle) {
+-                self.job_ready.broadcast(self.io);
+-            } else {
+-                var i: usize = 0;
+-                while (i < shared) : (i += 1) {
+-                    self.job_ready.signal(self.io);
+-                }
+-            }
++        inline fn wakeWorkersLocked(self: *Self, limit: usize) void {
++            if (limit == 0) return;
++            // Idle workers register under this mutex before releasing it to
++            // wait. Advance the epoch even if every worker is still polling.
++            const epoch = self.ready_epoch.load(.monotonic);
++            self.ready_epoch.store(epoch +% 1, .release);
++            const idle = self.idle_workers.load(.monotonic);
++            if (idle != 0) self.io.futexWake(u32, &self.ready_epoch.raw, @intCast(@min(limit, idle)));
+         }
+
+         /// Reclaim a job that is still queued in the owner's shared list.
+@@ -508,11 +510,11 @@ pub fn Pool(comptime Ctx: type) type {
+             self.pushExecuteState(state);
+             // Normal joins already have capacity and publication's wake-ups.
+             // Only actual state exhaustion needs the pool mutex for the wake.
+-            if (self.execute_state_pressure.load(.monotonic) and self.idle_workers.load(.monotonic) != 0) {
++            if (self.execute_state_pressure.load(.monotonic)) {
+                 self.mutex.lockUncancelable(self.io);
+                 defer self.mutex.unlock(self.io);
+                 if (self.execute_state_pressure.load(.monotonic) and self.ready_owners.head != null)
+-                    self.job_ready.signal(self.io);
++                    self.wakeWorkersLocked(1);
+             }
+         }
+
+@@ -556,7 +558,7 @@ pub fn Pool(comptime Ctx: type) type {
+         fn releaseExecuteStateLocked(self: *Self, state: *ExecuteState) void {
+             self.pushExecuteState(state);
+             if (self.execute_state_pressure.load(.monotonic) and self.ready_owners.head != null and self.idle_workers.load(.monotonic) != 0)
+-                self.job_ready.signal(self.io);
++                self.wakeWorkersLocked(1);
+         }
+
+         /// Pick one shared job. Called with the pool mutex held.
+@@ -612,7 +614,7 @@ pub fn Pool(comptime Ctx: type) type {
+             const free = self.execute_free_count;
+             self.unlockExecuteFree();
+
+-            const idle = self.idle_workers.load(.monotonic);
++            const idle = @min(self.idle_workers.load(.monotonic), self.spawned_background -| self.team_handoff.remaining());
+             const held = self.execute_states.len - free;
+             // A joined job has returned its state. Its worker may still be
+             // returning to the scheduler and not yet counted as idle.
+@@ -620,7 +622,70 @@ pub fn Pool(comptime Ctx: type) type {
+             const available = self.unreservedCapacity(@min(workers_available, free));
+             const shared = self.shareManyLocked(owner, @min(max, available));
+             published.* = shared;
+-            self.wakeSharedLocked(shared, idle);
++            self.wakeWorkersLocked(shared);
++        }
++
++        /// Reserve the entire idle pool at an explicit scoped kickstart.
++        /// Already offered jobs and existing execution reservations take priority.
++        pub fn kickstartTeam(self: *Self, owner: *Worker(Ctx), count: usize, work: *const TeamWork, offered: *usize) bool {
++            if (count != self.spawned_background or count < 2 or count > team_handoff_mod.max_workers) return false;
++            self.mutex.lockUncancelable(self.io);
++            defer self.mutex.unlock(self.io);
++            if (self.team_reserved or self.ready_owners.head != null or self.is_stopping.load(.monotonic) or
++                !owner.active.load(.monotonic) or !owner.job_head.isTail() or !owner.shared_head.isTail())
++                return false;
++
++            self.lockExecuteFree();
++            if (self.execute_free_count != self.execute_states.len or count > self.execute_free_count) {
++                self.unlockExecuteFree();
++                return false;
++            }
++            self.team_state_head = self.execute_free;
++            var tail = self.team_state_head;
++            for (1..count) |_| tail = self.execute_states[tail].next_free;
++            self.execute_free = self.execute_states[tail].next_free;
++            self.execute_states[tail].next_free = no_execute_state;
++            self.execute_free_count -= count;
++            self.unlockExecuteFree();
++            self.team_states = count;
++            self.team_reserved = true;
++            offered.* = count;
++            self.team_handoff.publish(work, count);
++            self.wakeWorkersLocked(count);
++            return true;
++        }
++
++        pub fn withdrawTeam(self: *Self, count: usize) void {
++            const withdrawn = self.team_handoff.takePending(count);
++            if (withdrawn == 0) return;
++            self.team_handoff.complete(self.io, withdrawn);
++            self.mutex.lockUncancelable(self.io);
++            defer self.mutex.unlock(self.io);
++            self.returnTeamStatesLocked(withdrawn);
++        }
++
++        pub fn joinTeamHandoff(self: *Self, spins: usize) void {
++            self.team_handoff.wait(self.io, spins);
++            self.mutex.lockUncancelable(self.io);
++            defer self.mutex.unlock(self.io);
++            self.returnTeamStatesLocked(self.team_states);
++            self.team_reserved = false;
++        }
++
++        fn returnTeamStatesLocked(self: *Self, count: usize) void {
++            if (count == 0) return;
++            self.lockExecuteFree();
++            var tail = self.team_state_head;
++            for (1..count) |_| tail = self.execute_states[tail].next_free;
++            const head = self.team_state_head;
++            self.team_state_head = self.execute_states[tail].next_free;
++            self.execute_states[tail].next_free = self.execute_free;
++            self.execute_free = head;
++            self.execute_free_count += count;
++            self.team_states -= count;
++            self.unlockExecuteFree();
++
++            if (self.ready_owners.head != null) self.wakeWorkersLocked(count);
+         }
+
+         fn placeWorker(self: *Self, index: usize) void {
+@@ -646,20 +711,51 @@ pub fn Pool(comptime Ctx: type) type {
+         fn backgroundWorker(self: *Self, w: *Worker(Ctx)) void {
+             self.placeWorker(w.index);
+             self.workers_ready.post(self.io);
+-            self.mutex.lockUncancelable(self.io);
+-            defer self.mutex.unlock(self.io);
+
++            const mailbox = self.team_handoff.mailbox(w.index);
++            var warm_spins: usize = 0;
++            var observed_epoch: u32 = 0;
+             while (true) {
+-                if (self.is_stopping.load(.monotonic)) break;
++                if (mailbox) |slot| {
++                    while (warm_spins != 0 and slot.load(.monotonic) == null and
++                        self.ready_epoch.load(.monotonic) == observed_epoch) : (warm_spins -= 1)
++                    {
++                        std.atomic.spinLoopHint();
++                    }
++                    if (slot.load(.monotonic) != null) {
++                        if (slot.swap(null, .acquire)) |work| {
++                            warm_spins = work.warm_spins;
++                            var task = w.beginFlat();
++                            work.run(@ptrCast(&task), work.context);
++                            observed_epoch = self.ready_epoch.load(.monotonic);
++                            // No scope-owned data is used after completion.
++                            self.team_handoff.complete(self.io, 1);
++                            continue;
++                        }
++                    }
++                }
++                warm_spins = 0;
++
++                self.mutex.lockUncancelable(self.io);
++                if (self.is_stopping.load(.monotonic)) {
++                    self.mutex.unlock(self.io);
++                    return;
++                }
++                // Assignment may have raced the unlocked mailbox check.
++                if (mailbox != null and mailbox.?.load(.monotonic) != null) {
++                    self.mutex.unlock(self.io);
++                    continue;
++                }
+                 if (self.popReadyJob()) |job| {
+                     self.mutex.unlock(self.io);
+                     w.executeJob(job);
+-                    self.mutex.lockUncancelable(self.io);
+                     continue;
+                 }
+
++                const epoch = self.ready_epoch.load(.monotonic);
+                 _ = self.idle_workers.fetchAdd(1, .monotonic);
+-                self.job_ready.waitUncancelable(self.io, &self.mutex);
++                self.mutex.unlock(self.io);
++                self.io.futexWaitUncancelable(u32, &self.ready_epoch.raw, epoch);
+                 _ = self.idle_workers.fetchSub(1, .monotonic);
+             }
+         }
+diff --git a/src/scheduler/team_handoff.zig b/src/scheduler/team_handoff.zig
+new file mode 100644
+index 0000000..1ed1e11
+--- /dev/null
++++ b/src/scheduler/team_handoff.zig
+@@ -0,0 +1,86 @@
++//! A pool-owned handoff for a whole idle team. Workers take their assignment
++//! atomically. The completion word lives in the pool so a late futex wake
++//! cannot outlive its storage when the owner reuses the scope stack.
++const std = @import("std");
++
++pub const max_workers = 63;
++const waiting: u32 = 1 << 31;
++
++pub const Work = struct {
++    context: *anyopaque,
++    run: *const fn (*anyopaque, *anyopaque) void,
++    warm_spins: usize,
++};
++
++pub const Handoff = struct {
++    const Mailbox = std.atomic.Value(?*const Work);
++
++    slots: [max_workers]Mailbox = @splat(.init(null)),
++    outstanding: std.atomic.Value(u32) = .init(0),
++
++    pub inline fn mailbox(self: *Handoff, index: usize) ?*Mailbox {
++        return if (index < max_workers) &self.slots[index] else null;
++    }
++
++    /// Publish after the scheduler has reserved the full batch. No mailbox
++    /// from a previous scope can survive its join.
++    pub fn publish(self: *Handoff, work: *const Work, count: usize) void {
++        self.outstanding.store(@intCast(count), .monotonic);
++        for (self.slots[0..count]) |*slot| slot.store(work, .release);
++    }
++
++    pub fn takePending(self: *Handoff, count: usize) u32 {
++        var withdrawn: u32 = 0;
++        for (self.slots[0..count]) |*slot| {
++            withdrawn += @intFromBool(slot.swap(null, .acq_rel) != null);
++        }
++        return withdrawn;
++    }
++
++    pub fn remaining(self: *const Handoff) usize {
++        return self.outstanding.load(.monotonic) & ~waiting;
++    }
++
++    pub inline fn complete(self: *Handoff, io: std.Io, count: u32) void {
++        if (self.outstanding.fetchSub(count, .release) == waiting | count)
++            io.futexWake(u32, &self.outstanding.raw, 1);
++    }
++
++    pub fn wait(self: *Handoff, io: std.Io, spin_budget: usize) void {
++        const word = &self.outstanding;
++        var spins = spin_budget;
++        var token = word.load(.acquire);
++        while (token & ~waiting != 0) {
++            if (spins != 0) {
++                spins -= 1;
++                std.atomic.spinLoopHint();
++            } else if (token & waiting != 0) {
++                io.futexWaitUncancelable(u32, &word.raw, token);
++            } else if (word.cmpxchgWeak(token, token | waiting, .monotonic, .monotonic) == null) {
++                io.futexWaitUncancelable(u32, &word.raw, token | waiting);
++            }
++            token = word.load(.acquire);
++        }
++    }
++};
++
++test "withdrawing mailboxes leaves a claimed assignment outstanding" {
++    const callback = struct {
++        fn run(_: *anyopaque, _: *anyopaque) void {}
++    }.run;
++    var handoff = Handoff{};
++    var context: u8 = 0;
++    const work = Work{ .run = callback, .context = &context, .warm_spins = 0 };
++    handoff.publish(&work, 3);
++
++    const taken = handoff.mailbox(1).?.swap(null, .acquire).?;
++    try std.testing.expect(taken == &work);
++    const withdrawn = handoff.takePending(3);
++    try std.testing.expectEqual(@as(u32, 2), withdrawn);
++    handoff.complete(std.testing.io, withdrawn);
++    try std.testing.expectEqual(@as(usize, 1), handoff.remaining());
++
++    handoff.complete(std.testing.io, 1);
++    handoff.wait(std.testing.io, 0);
++    try std.testing.expectEqual(@as(usize, 0), handoff.remaining());
++}

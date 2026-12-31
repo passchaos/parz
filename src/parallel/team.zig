@@ -1,5 +1,5 @@
 //! A scoped team for repeated flat dispatch. Each background lane enters the
-//! scope through the ordinary kickstart protocol and keeps its own context.
+//! scope through explicit kickstart and keeps its own context.
 const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("../core.zig");
@@ -97,11 +97,14 @@ pub fn Team(comptime Ctx: type) type {
         }
 
         fn joinTeam(self: *Self) ?usize {
-            var count = self.joined.load(.monotonic);
-            while (count & sealed == 0) {
-                count = self.joined.cmpxchgWeak(count, count + 1, .acq_rel, .monotonic) orelse return count;
-            }
-            return null;
+            // The owner captures the admitted count when sealing. Late
+            // arrivals may increment the low bits without joining the team.
+            const count = self.joined.fetchAdd(1, .acq_rel);
+            return if (count & sealed == 0) count else null;
+        }
+
+        fn directWorker(raw_task: *anyopaque, raw_team: *anyopaque) void {
+            workerLoop(@ptrCast(@alignCast(raw_task)), @ptrCast(@alignCast(raw_team)));
         }
 
         fn workerLoop(task: *Task, self: *Self) void {
@@ -338,6 +341,23 @@ pub fn withTeam(
         0;
     var team = T{ .caller = caller, .wait_policy = options.wait_policy };
     if (requested == 0) return body(&team, shared);
+
+    const work = T.PoolType.TeamWork{
+        .context = @ptrCast(&team),
+        .run = T.directWorker,
+        .warm_spins = scope_spins * 4,
+    };
+    if (options.wait_policy == .active and options.startup_timeout_ns != 0 and pool.kickstartTeam(caller, requested, &work, &team.expected)) {
+        for (team.completions[0 .. team.expected + 1]) |*slot| slot.epoch = .init(0);
+        waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns, options.wait_policy);
+        team.background_lanes = team.joined.fetchOr(sealed, .acq_rel);
+        if (team.background_lanes != team.expected) pool.withdrawTeam();
+        defer {
+            if (team.background_lanes != 0) _ = team.publish(stop_generation | ticket_bit, team.background_lanes, 0);
+            pool.joinTeamHandoff(scope_spins);
+        }
+        return body(&team, shared);
+    }
 
     var task = caller.beginFlat();
     var jobs: [max_lanes - 1]T.Future = undefined;
@@ -769,5 +789,127 @@ test "scoped team keeps ordered results when a combine runs another fold" {
         const caller = pool.claimFlatCaller().?;
         defer pool.releaseCaller(caller);
         try withTeam(caller, .{ .startup_timeout_ns = std.time.ns_per_s }, {}, Check.run);
+    }
+}
+
+test "direct team holds its reservation against a concurrent caller" {
+    if (builtin.single_threaded or builtin.cpu.arch.isWasm()) return error.SkipZigTest;
+    const api = @import("../parallel.zig");
+    const P = core.Pool(void);
+    const W = core.Worker(void);
+    const Check = struct {
+        pool: *P,
+        entered: std.Io.Event = .unset,
+        peer_offered: std.Io.Event = .unset,
+        peer_failure: ?anyerror = null,
+
+        fn sum(_: *W, _: void, index: usize) usize {
+            return index;
+        }
+
+        fn add(a: usize, b: usize) usize {
+            return a + b;
+        }
+
+        fn fold(team: *Team(void)) !void {
+            const result = try api.parallelFoldInfallible(team, usize, {}, 128, .{
+                .serial_threshold = 0,
+                .schedule = .static,
+                .chunks_per_worker = 1,
+            }, 0, sum, add);
+            try std.testing.expectEqual(@as(usize, 8128), result);
+        }
+
+        fn primary(team: *Team(void), self: *@This()) anyerror!void {
+            const io = self.pool.io;
+            defer {
+                self.entered.set(io);
+                self.peer_offered.waitUncancelable(io);
+            }
+            try std.testing.expect(self.pool.team_reserved);
+            try std.testing.expectEqual(@as(usize, 4), team.laneCount());
+            try fold(team);
+            return error.Stop;
+        }
+
+        fn checkPeer(team: *Team(void), _: void) anyerror!void {
+            try std.testing.expectEqual(@as(usize, 1), team.laneCount());
+            try fold(team);
+        }
+
+        fn signal(task: *core.Task(void), started: *std.Io.Event) void {
+            started.set(task.worker.pool.io);
+        }
+
+        fn runPeer(self: *@This()) void {
+            const io = self.pool.io;
+            defer self.peer_offered.set(io);
+            const caller = self.pool.claimFlatCaller() orelse {
+                self.peer_failure = error.NoCaller;
+                return;
+            };
+            defer self.pool.releaseCaller(caller);
+            self.entered.waitUncancelable(io);
+            withTeam(caller, .{}, {}, checkPeer) catch |err| {
+                self.peer_failure = err;
+                return;
+            };
+
+            // Publish ordinary work while the primary team holds every
+            // execution-state credit. Releasing the team must wake it.
+            var started: std.Io.Event = .unset;
+            var task = caller.beginFlat();
+            var pending: core.Future(void, *std.Io.Event, void) = undefined;
+            var tail: core.Future(void, void, void) = undefined;
+            pending.initFork(&task, signal, &started);
+            tail.initFork(&task, retain, {});
+            self.pool.kickstart(caller, 1);
+            tail.joinOrCall(&task, retain);
+            self.peer_offered.set(io);
+            started.waitTimeout(io, .{ .duration = .{
+                .raw = .fromNanoseconds(std.time.ns_per_s),
+                .clock = .awake,
+            } }) catch |err| {
+                self.peer_failure = err;
+            };
+            pending.joinOrCall(&task, signal);
+        }
+
+        fn checkTimed(team: *Team(void), _: void) anyerror!void {
+            try std.testing.expect(team.caller.pool.team_reserved);
+            try std.testing.expect(team.laneCount() <= 4);
+            try fold(team);
+        }
+
+        fn checkRestored(team: *Team(void), _: void) anyerror!void {
+            try std.testing.expect(team.caller.pool.team_reserved);
+            try std.testing.expectEqual(@as(usize, 4), team.laneCount());
+            try fold(team);
+        }
+    };
+
+    var pool = try P.init(std.testing.allocator, std.testing.io, .{
+        .workers = 3,
+        .max_workers = 3,
+        .max_execute_states = 3,
+        .max_callers = 2,
+    });
+    defer pool.deinit();
+    try pool.start();
+    if (pool.parallelWorkerCount() != 4) return error.SkipZigTest;
+    const caller = pool.claimFlatCaller().?;
+    defer pool.releaseCaller(caller);
+
+    var check = Check{ .pool = &pool };
+    const peer = try std.Thread.spawn(.{}, Check.runPeer, .{&check});
+    const result = withTeam(caller, .{ .wait_policy = .active, .startup_timeout_ns = std.time.ns_per_s }, &check, Check.primary);
+    check.entered.set(pool.io);
+    peer.join();
+    if (check.peer_failure) |err| return err;
+    try std.testing.expectError(error.Stop, result);
+
+    for (0..4) |_| {
+        try withTeam(caller, .{ .wait_policy = .active, .startup_timeout_ns = 1 }, {}, Check.checkTimed);
+        try withTeam(caller, .{ .wait_policy = .active, .startup_timeout_ns = std.time.ns_per_s }, {}, Check.checkRestored);
     }
 }

@@ -174,6 +174,10 @@ workers have parked, the caller can run unclaimed slots on its own worker
 context while they wake up. Active and adaptive scopes also poll briefly
 while waiting for startup and while joining a fully admitted team. A scope
 retains its admitted workers until exit.
+An active scope can publish one assignment to the pool's entire
+background team when all lanes are available. Startup still
+honors `startup_timeout_ns`. On exit, workers briefly poll for the next
+assignment to reduce latency across consecutive active scopes.
 Flat-call options control the per-round lane budget, serial fallback,
 cancellation, and partitioning. A passive two-lane round can use any admitted
 background worker. The static schedule fixes the partition and result order.
