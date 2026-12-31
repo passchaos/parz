@@ -98,7 +98,7 @@ taskset -c 0,2,4,6,8,10,12,14 zig-out/bin/compare-parz \
 Every measured parz checksum is validated, including samples on either side
 of the reported median.
 
-## Same-kernel OpenMP comparison
+## Same-kernel OpenMP and Rayon comparison
 
 `run_flat.py` builds one native C kernel and calls it from ordinary parz
 dispatch, `parz.withTeam`, OpenMP `parallel for`, and a single persistent
@@ -150,8 +150,12 @@ use system CPU placement.
 The runner verifies every kernel result, alternates the serial and parallel
 paths, and reverses engine order each outer round. It preserves each
 process log and sample in the JSON report. Scope admission is reported
-separately as `startup_ns`. The gap case reports process CPU time and elapsed
-time during a 50 ms inter-call wait under each wait policy. The single-call
+separately as `startup_ns`. The gap cases report process CPU time and elapsed
+time during 1 ms and 50 ms inter-call waits. The single-call
 case measures each invocation separately. Hot rows use per-sample batches
 to reduce clock overhead, so their p90 refers to the per-call average of
 each batch.
+
+The [three-device comparison](../../docs/validation/2026-12-31-openmp-rayon/)
+includes runtime source links, paired timings, and the adaptive completion
+trials.

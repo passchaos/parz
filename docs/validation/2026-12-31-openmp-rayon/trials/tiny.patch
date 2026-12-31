@@ -1,0 +1,434 @@
+diff --git a/src/parallel/dispatch.zig b/src/parallel/dispatch.zig
+index 5ea613e..154fd9a 100644
+--- a/src/parallel/dispatch.zig
++++ b/src/parallel/dispatch.zig
+@@ -73,9 +73,9 @@ fn acquireStorage(
+
+ pub noinline fn dispatchRange(
+     pool: anytype,
+     task: anytype,
+-    team: anytype,
++    team_dispatch: anytype,
+     comptime Input: type,
+     runner: anytype,
+     count: usize,
+     chunks: usize,
+@@ -84,21 +84,21 @@ pub noinline fn dispatchRange(
+     scratch: ?*Scratch,
+     comptime exec: anytype,
+ ) anyerror!void {
+     var fallback = std.heap.stackFallback(stack_bytes, pool.allocator);
+-    var lease = acquireStorage(pool, scratch, anyerror!void, @TypeOf(team) == void, chunks, lanes, schedule, &fallback);
++    var lease = acquireStorage(pool, scratch, anyerror!void, @TypeOf(team_dispatch) == void, chunks, lanes, schedule, &fallback);
+     defer lease.deinit();
+     const allocator = lease.allocator;
+     const results = try allocator.alloc(anyerror!void, chunks);
+     defer allocator.free(results);
+-    try runLanes(pool, task, team, Input, runner, count, lanes, schedule, results, allocator, exec);
++    try runLanes(pool, task, team_dispatch, Input, runner, count, lanes, schedule, results, allocator, exec);
+     for (results) |result| try result;
+ }
+
+ pub noinline fn dispatchFold(
+     pool: anytype,
+     task: anytype,
+-    team: anytype,
++    team_dispatch: anytype,
+     comptime T: type,
+     comptime Input: type,
+     runner: anytype,
+     count: usize,
+@@ -110,14 +110,14 @@ pub noinline fn dispatchFold(
+     comptime exec: anytype,
+     comptime combine: anytype,
+ ) anyerror!T {
+     var fallback = std.heap.stackFallback(stack_bytes, pool.allocator);
+-    var lease = acquireStorage(pool, scratch, anyerror!T, @TypeOf(team) == void, chunks, lanes, schedule, &fallback);
++    var lease = acquireStorage(pool, scratch, anyerror!T, @TypeOf(team_dispatch) == void, chunks, lanes, schedule, &fallback);
+     defer lease.deinit();
+     const allocator = lease.allocator;
+     const results = try allocator.alloc(anyerror!T, chunks);
+     defer allocator.free(results);
+-    try runLanes(pool, task, team, Input, runner, count, lanes, schedule, results, allocator, exec);
++    try runLanes(pool, task, team_dispatch, Input, runner, count, lanes, schedule, results, allocator, exec);
+     var total = identity;
+     for (results) |result| total = combine(total, try result);
+     return total;
+ }
+@@ -126,9 +126,9 @@ pub noinline fn dispatchFold(
+ /// plain-return chunk callback. Allocation errors still propagate to callers.
+ pub noinline fn dispatchFoldValue(
+     pool: anytype,
+     task: anytype,
+-    team: anytype,
++    team_dispatch: anytype,
+     comptime T: type,
+     comptime Input: type,
+     runner: anytype,
+     count: usize,
+@@ -139,31 +139,32 @@ pub noinline fn dispatchFoldValue(
+     identity: T,
+     comptime exec: anytype,
+     comptime combine: anytype,
+ ) anyerror!T {
+-    if (comptime @TypeOf(team) != void) {
++    if (comptime @TypeOf(team_dispatch) != void) {
++        const team = team_dispatch.team;
+         const Team = @TypeOf(team.*);
+         if (comptime @sizeOf(T) <= Team.fold_result_bytes and @alignOf(T) <= Team.fold_result_alignment) {
+             if (scratch == null and schedule == .static and chunks == lanes and lanes > 1 and !team.fold_results_in_use) {
+-                return foldStaticTeam(task, team, T, Input, runner, count, lanes, identity, exec, combine);
++                return foldStaticTeam(task, team_dispatch, T, Input, runner, count, lanes, identity, exec, combine);
+             }
+         }
+     }
+     var fallback = std.heap.stackFallback(stack_bytes, pool.allocator);
+-    var lease = acquireStorage(pool, scratch, T, @TypeOf(team) == void, chunks, lanes, schedule, &fallback);
++    var lease = acquireStorage(pool, scratch, T, @TypeOf(team_dispatch) == void, chunks, lanes, schedule, &fallback);
+     defer lease.deinit();
+     const allocator = lease.allocator;
+     const results = try allocator.alloc(T, chunks);
+     defer allocator.free(results);
+-    try runLanes(pool, task, team, Input, runner, count, lanes, schedule, results, allocator, exec);
++    try runLanes(pool, task, team_dispatch, Input, runner, count, lanes, schedule, results, allocator, exec);
+     var total = identity;
+     for (results) |result| total = combine(total, result);
+     return total;
+ }
+
+ fn foldStaticTeam(
+     task: anytype,
+-    team: anytype,
++    team_dispatch: anytype,
+     comptime T: type,
+     comptime Input: type,
+     runner: anytype,
+     count: usize,
+@@ -171,8 +172,9 @@ fn foldStaticTeam(
+     identity: T,
+     comptime exec: anytype,
+     comptime combine: anytype,
+ ) T {
++    const team = team_dispatch.team;
+     const Task = @TypeOf(task.*);
+     const State = struct {
+         team: @TypeOf(team),
+         runner: @TypeOf(runner),
+@@ -191,9 +193,9 @@ fn foldStaticTeam(
+     // itself dispatch a nested fold on the owner.
+     team.fold_results_in_use = true;
+     defer team.fold_results_in_use = false;
+     var state = State{ .team = team, .runner = runner, .size = count / lanes, .extra = count % lanes };
+-    team.dispatch(task, &state, lanes, State.run);
++    team.dispatchWithEstimate(task, &state, lanes, team_dispatch.work_ns, State.run);
+     var total = identity;
+     for (0..lanes) |lane| total = combine(total, team.foldResult(T, lane).*);
+     return total;
+ }
+@@ -204,9 +206,9 @@ fn foldStaticTeam(
+ /// future is the retained local tail and runs before any waits.
+ fn runLanes(
+     pool: anytype,
+     task: anytype,
+-    team: anytype,
++    team_dispatch: anytype,
+     comptime Input: type,
+     runner: anytype,
+     count: usize,
+     requested_lanes: usize,
+@@ -223,17 +225,17 @@ fn runLanes(
+         return;
+     }
+
+     return switch (schedule) {
+-        .dynamic => runDynamicLanes(pool, task, team, Input, runner, count, lanes, results, allocator, exec),
+-        .static => runStaticLanes(pool, task, team, Input, runner, count, lanes, results, allocator, exec),
++        .dynamic => runDynamicLanes(pool, task, team_dispatch, Input, runner, count, lanes, results, allocator, exec),
++        .static => runStaticLanes(pool, task, team_dispatch, Input, runner, count, lanes, results, allocator, exec),
+     };
+ }
+
+ fn runDynamicLanes(
+     pool: anytype,
+     task: anytype,
+-    team: anytype,
++    team_dispatch: anytype,
+     comptime Input: type,
+     runner: anytype,
+     count: usize,
+     lanes: usize,
+@@ -285,15 +287,15 @@ fn runDynamicLanes(
+         .size = count / results.len,
+         .extra = count % results.len,
+         .claim_batch = dynamicClaimBatch(results.len),
+     };
+-    if (comptime @TypeOf(team) != void) {
++    if (comptime @TypeOf(team_dispatch) != void) {
+         const TeamRun = struct {
+             fn run(t: *Task, raw: *anyopaque, _: usize) void {
+                 State.run(t, raw);
+             }
+         };
+-        team.dispatch(task, &state, lanes, TeamRun.run);
++        team_dispatch.team.dispatchWithEstimate(task, &state, lanes, team_dispatch.work_ns, TeamRun.run);
+         return;
+     }
+     const Fut = core.Future(P.Context, *anyopaque, void);
+     const futures = try allocator.alloc(Fut, lanes);
+@@ -306,9 +308,9 @@ fn runDynamicLanes(
+
+ fn runStaticLanes(
+     pool: anytype,
+     task: anytype,
+-    team: anytype,
++    team_dispatch: anytype,
+     comptime Input: type,
+     runner: anytype,
+     count: usize,
+     lanes: usize,
+@@ -354,15 +356,15 @@ fn runStaticLanes(
+         .extra = count % results.len,
+         .span_size = results.len / lanes,
+         .span_extra = results.len % lanes,
+     };
+-    if (comptime @TypeOf(team) != void) {
++    if (comptime @TypeOf(team_dispatch) != void) {
+         const TeamRun = struct {
+             fn run(t: *Task, raw: *anyopaque, lane: usize) void {
+                 LaneExec.run(t, .{ .state = raw, .lane = lane });
+             }
+         };
+-        team.dispatch(task, &state, lanes, TeamRun.run);
++        team_dispatch.team.dispatchWithEstimate(task, &state, lanes, team_dispatch.work_ns, TeamRun.run);
+         return;
+     }
+     const Fut = core.Future(P.Context, StaticInput, void);
+     const futures = try allocator.alloc(Fut, lanes);
+diff --git a/src/parallel/executor.zig b/src/parallel/executor.zig
+index 3b38bf2..e628f53 100644
+--- a/src/parallel/executor.zig
++++ b/src/parallel/executor.zig
+@@ -3,8 +3,11 @@
+ fn isTeam(comptime Executor: type) bool {
+     return @hasDecl(@typeInfo(Executor).pointer.child, "is_parz_team");
+ }
+
++const Options = @import("types.zig").Options;
++const estimatedWorkNs = @import("planning.zig").estimatedWorkNs;
++
+ pub fn PoolType(comptime Executor: type) type {
+     const E = @typeInfo(Executor).pointer.child;
+     if (isTeam(Executor)) return E.PoolType;
+     return if (@hasField(E, "pool")) @typeInfo(@TypeOf(@as(E, undefined).pool)).pointer.child else E;
+@@ -23,10 +26,15 @@ pub fn borrowedWorker(executor: anytype) ?*PoolType(@TypeOf(executor)).WorkerTyp
+ pub inline fn laneCount(executor: anytype) usize {
+     return if (comptime isTeam(@TypeOf(executor))) executor.laneCount() else getPool(executor).parallelWorkerCount();
+ }
+
+-pub inline fn dispatchTeam(executor: anytype) if (isTeam(@TypeOf(executor))) @TypeOf(executor) else void {
+-    return if (comptime isTeam(@TypeOf(executor))) executor else {};
++pub inline fn dispatchTeam(executor: anytype, count: usize, options: Options) if (isTeam(@TypeOf(executor))) struct {
++    team: @TypeOf(executor),
++    work_ns: ?usize,
++} else void {
++    return if (comptime isTeam(@TypeOf(executor)))
++        .{ .team = executor, .work_ns = estimatedWorkNs(count, options) }
++    else {};
+ }
+
+ /// A serial call on an explicit worker borrows its context. A pool call owns
+ /// the same independent temporary context and fallback index as before.
+diff --git a/src/parallel/fold.zig b/src/parallel/fold.zig
+index 4f6f2aa..ed42c6d 100644
+--- a/src/parallel/fold.zig
++++ b/src/parallel/fold.zig
+@@ -76,9 +76,9 @@ pub fn parallelFold(
+     });
+     defer if (executor_mod.borrowedWorker(executor) == null) pool.releaseCaller(caller);
+     var task = caller.beginFlat();
+
+-    const result = try dispatchFold(pool, &task, executor_mod.dispatchTeam(executor), T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
++    const result = try dispatchFold(pool, &task, executor_mod.dispatchTeam(executor, count, options), T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
+     // Dispatch has already selected any chunk error in index order. Only
+     // successful reduction reaches this final cancellation checkpoint.
+     try checkCancel(options.cancel);
+     return result;
+@@ -154,11 +154,11 @@ pub fn parallelFoldInfallible(
+     defer if (executor_mod.borrowedWorker(executor) == null) pool.releaseCaller(caller);
+     var task = caller.beginFlat();
+
+     if (options.cancel == null) {
+-        return dispatchFoldValue(pool, &task, executor_mod.dispatchTeam(executor), T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, ExecValue.exec, combine);
++        return dispatchFoldValue(pool, &task, executor_mod.dispatchTeam(executor, count, options), T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, ExecValue.exec, combine);
+     }
+-    const result = try dispatchFold(pool, &task, executor_mod.dispatchTeam(executor), T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
++    const result = try dispatchFold(pool, &task, executor_mod.dispatchTeam(executor, count, options), T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
+     try checkCancel(options.cancel);
+     return result;
+ }
+
+diff --git a/src/parallel/planning.zig b/src/parallel/planning.zig
+index 08d2536..da4dc7e 100644
+--- a/src/parallel/planning.zig
++++ b/src/parallel/planning.zig
+@@ -40,15 +40,19 @@ pub const Plan = struct {
+     chunks: usize,
+     lanes: usize,
+ };
+
++pub inline fn estimatedWorkNs(count: usize, options: Options) ?usize {
++    return options.estimated_work_ns orelse
++        if (options.estimated_item_ns != 0) count *| options.estimated_item_ns else null;
++}
++
+ /// Null selects the direct serial path. A requested chunked call retains its
+ /// partitions even with a single lane, including on single-threaded targets.
+ pub fn plan(count: usize, options: Options, worker_count: usize) ?Plan {
+     if (count == 0 or count < options.serial_threshold) return null;
+     const force_chunks = options.serial_threshold == 0;
+-    const work_ns: ?usize = options.estimated_work_ns orelse
+-        if (options.estimated_item_ns != 0) count *| options.estimated_item_ns else null;
++    const work_ns = estimatedWorkNs(count, options);
+     var lanes = @max(1, if (options.max_workers == 0) worker_count else @min(worker_count, options.max_workers));
+     if (work_ns) |estimated| {
+         if (!force_chunks and estimated < options.min_parallel_ns) return null;
+         if (options.min_parallel_lane_ns != 0) {
+diff --git a/src/parallel/range.zig b/src/parallel/range.zig
+index ee814ff..cc8269f 100644
+--- a/src/parallel/range.zig
++++ b/src/parallel/range.zig
+@@ -59,9 +59,9 @@ pub fn parallelForRange(
+     });
+     defer if (executor_mod.borrowedWorker(executor) == null) pool.releaseCaller(caller);
+     var task = caller.beginFlat();
+
+-    try dispatchRange(pool, &task, executor_mod.dispatchTeam(executor), Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, Exec.exec);
++    try dispatchRange(pool, &task, executor_mod.dispatchTeam(executor, count, options), Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, Exec.exec);
+     try checkCancel(options.cancel);
+ }
+
+ /// Deterministic ordered fold over planned ranges. `map_range` is invoked
+@@ -110,9 +110,9 @@ pub fn parallelFoldRange(
+     });
+     defer if (executor_mod.borrowedWorker(executor) == null) pool.releaseCaller(caller);
+     var task = caller.beginFlat();
+
+-    const result = try dispatchFold(pool, &task, executor_mod.dispatchTeam(executor), T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
++    const result = try dispatchFold(pool, &task, executor_mod.dispatchTeam(executor, count, options), T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
+     try checkCancel(options.cancel);
+     return result;
+ }
+
+@@ -167,11 +167,11 @@ pub fn parallelFoldRangeInfallible(
+     defer if (executor_mod.borrowedWorker(executor) == null) pool.releaseCaller(caller);
+     var task = caller.beginFlat();
+
+     if (options.cancel == null) {
+-        return dispatchFoldValue(pool, &task, executor_mod.dispatchTeam(executor), T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, ExecValue.exec, combine);
++        return dispatchFoldValue(pool, &task, executor_mod.dispatchTeam(executor, count, options), T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, ExecValue.exec, combine);
+     }
+-    const result = try dispatchFold(pool, &task, executor_mod.dispatchTeam(executor), T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
++    const result = try dispatchFold(pool, &task, executor_mod.dispatchTeam(executor, count, options), T, Input, &runner, count, dispatch_plan.chunks, dispatch_plan.lanes, options.schedule, options.scratch, identity, Exec.exec, combine);
+     try checkCancel(options.cancel);
+     return result;
+ }
+
+diff --git a/src/parallel/team.zig b/src/parallel/team.zig
+index be76590..a1c69bf 100644
+--- a/src/parallel/team.zig
++++ b/src/parallel/team.zig
+@@ -13,8 +13,11 @@ const generation_step: u32 = 4 * max_lanes;
+ const generation_mask: u32 = ~(generation_step - 1);
+ const stop_generation: u32 = generation_mask;
+ const second_fence: u32 = stop_generation - generation_step;
+ const first_fence: u32 = second_fence - generation_step;
++const local_round_work_ns = 4 * std.time.ns_per_us;
++const wake_budget_ns = 20 * std.time.ns_per_us;
++const burst_gap_ns = 100 * std.time.ns_per_us;
+ const adaptive_spins: usize = switch (builtin.cpu.arch) {
+     .aarch64, .aarch64_be => 4096,
+     else => 512,
+ };
+@@ -70,8 +73,10 @@ pub fn Team(comptime Ctx: type) type {
+         background_lanes: usize = 0,
+         publication: Publication = .{},
+         generation: u32 = 0,
+         next_fence: u32 = first_fence,
++        local_work_ns: usize = 0,
++        local_round_at: i96 = 0,
+         running: bool = false,
+         fold_results_in_use: bool = false,
+         completions: [max_lanes]Completion = @splat(.{}),
+
+@@ -220,8 +225,47 @@ pub fn Team(comptime Ctx: type) type {
+             self.generation = next;
+             return next;
+         }
+
++        fn canRunLocally(self: *Self, work_ns: usize) bool {
++            @branchHint(.cold);
++            const io = self.caller.pool.io;
++            const now = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
++            const accumulated = if (now - self.local_round_at <= burst_gap_ns) self.local_work_ns else 0;
++            const work = accumulated + @max(work_ns, std.time.ns_per_us);
++            if (work >= wake_budget_ns) {
++                self.local_work_ns = 0;
++                return false;
++            }
++            self.local_work_ns = work;
++            self.local_round_at = now;
++            return true;
++        }
++
++        inline fn dispatchLocal(self: *Self, task: *Task, context: *anyopaque, lanes: usize, run: Run) void {
++            std.debug.assert(!self.running and lanes > 1 and lanes <= self.laneCount());
++            self.running = true;
++            defer self.running = false;
++            // The previous dispatch is already joined. Keep its publication
++            // intact and consume the planned slots on the caller.
++            var lane = lanes;
++            while (lane != 0) {
++                lane -= 1;
++                run(task, context, lane);
++            }
++        }
++
++        pub inline fn dispatchWithEstimate(self: *Self, task: *Task, context: *anyopaque, lanes: usize, work_ns: ?usize, comptime run: Run) void {
++            if ((work_ns orelse std.math.maxInt(usize)) <= local_round_work_ns and
++                self.wait_policy == .adaptive and self.publication.token.load(.monotonic) & parked_bit != 0 and
++                self.canRunLocally(work_ns.?))
++            {
++                self.dispatchLocal(task, context, lanes, run);
++            } else {
++                self.dispatch(task, context, lanes, run);
++            }
++        }
++
+         /// Internal flat dispatch protocol. Call from the team's owner.
+         pub fn dispatch(self: *Self, task: *Task, context: *anyopaque, lanes: usize, comptime run: Run) void {
+             std.debug.assert(!self.running and lanes > 1 and lanes <= self.laneCount());
+             self.running = true;
+@@ -430,9 +474,9 @@ test "scoped team drains skipped lanes before reusing generations" {
+         try withTeam(caller, .{ .wait_policy = policy, .startup_timeout_ns = std.time.ns_per_s }, {}, Check.run);
+     }
+ }
+
+-test "scoped adaptive dispatch runs each unclaimed slot once on the caller" {
++test "scoped adaptive dispatch runs a small parked round without publishing" {
+     const Check = struct {
+         caller: *core.Worker(void),
+         lanes: [4]usize = @splat(0),
+
+@@ -451,9 +495,11 @@ test "scoped adaptive dispatch runs each unclaimed slot once on the caller" {
+     var team = Team(void){ .caller = caller, .background_lanes = 3, .wait_policy = .adaptive };
+     // Model a parked team whose workers haven't returned from the wake yet.
+     team.publication.token.store(parked_bit, .monotonic);
+     var check = Check{ .caller = caller };
+-    team.dispatch(&task, &check, 4, Check.run);
++    team.dispatchWithEstimate(&task, &check, 4, 0, Check.run);
++    try std.testing.expectEqual(parked_bit, team.publication.token.load(.monotonic));
++    try std.testing.expectEqual(@as(u32, 0), team.generation);
+     try std.testing.expectEqual(@as([4]usize, @splat(1)), check.lanes);
+ }
+
+ test "scoped team fallback retains outstanding caller futures" {

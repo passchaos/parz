@@ -1,0 +1,35 @@
+diff --git a/bench/compare/flat.zig b/bench/compare/flat.zig
+index 3270f61..030e46e 100644
+--- a/bench/compare/flat.zig
++++ b/bench/compare/flat.zig
+@@ -112,8 +112,12 @@ pub fn main(init: std.process.Init) !void {
+     const data = try init.gpa.alloc(u64, count);
+     defer init.gpa.free(data);
+     for (data, 0..) |*value, i| value.* = i;
+
++    const work_ns = if (init.environ_map.get("PARZ_COMPARE_WORK_NS")) |estimate|
++        try std.fmt.parseInt(usize, estimate, 10)
++    else
++        null;
+     var trial = Trial{
+         .case = .{
+             .data = data.ptr,
+             .count = count,
+@@ -125,9 +129,16 @@ pub fn main(init: std.process.Init) !void {
+             .lanes = @intCast(lanes),
+             .dynamic = @intFromBool(schedule == .dynamic),
+             .caller_cpu = caller_cpu,
+         },
+-        .options = .{ .serial_threshold = 0, .max_chunks = chunks, .chunks_per_worker = chunks_per_lane, .schedule = schedule },
++        .options = .{
++            .serial_threshold = 0,
++            .max_chunks = chunks,
++            .chunks_per_worker = chunks_per_lane,
++            .schedule = schedule,
++            .estimated_work_ns = work_ns,
++            .min_parallel_lane_ns = 0,
++        },
+         .checksum = flat_kernel(kind, data.ptr, 0, count),
+     };
+
+     switch (engine) {

@@ -1,0 +1,181 @@
+diff --git a/src/parallel/dispatch.zig b/src/parallel/dispatch.zig
+index 5ea613e..fa71140 100644
+--- a/src/parallel/dispatch.zig
++++ b/src/parallel/dispatch.zig
+@@ -191,9 +191,9 @@ fn foldStaticTeam(
+     // itself dispatch a nested fold on the owner.
+     team.fold_results_in_use = true;
+     defer team.fold_results_in_use = false;
+     var state = State{ .team = team, .runner = runner, .size = count / lanes, .extra = count % lanes };
+-    team.dispatch(task, &state, lanes, State.run);
++    team.dispatch(task, &state, lanes, true, State.run);
+     var total = identity;
+     for (0..lanes) |lane| total = combine(total, team.foldResult(T, lane).*);
+     return total;
+ }
+@@ -291,9 +291,9 @@ fn runDynamicLanes(
+             fn run(t: *Task, raw: *anyopaque, _: usize) void {
+                 State.run(t, raw);
+             }
+         };
+-        team.dispatch(task, &state, lanes, TeamRun.run);
++        team.dispatch(task, &state, lanes, false, TeamRun.run);
+         return;
+     }
+     const Fut = core.Future(P.Context, *anyopaque, void);
+     const futures = try allocator.alloc(Fut, lanes);
+@@ -360,9 +360,9 @@ fn runStaticLanes(
+             fn run(t: *Task, raw: *anyopaque, lane: usize) void {
+                 LaneExec.run(t, .{ .state = raw, .lane = lane });
+             }
+         };
+-        team.dispatch(task, &state, lanes, TeamRun.run);
++        team.dispatch(task, &state, lanes, true, TeamRun.run);
+         return;
+     }
+     const Fut = core.Future(P.Context, StaticInput, void);
+     const futures = try allocator.alloc(Fut, lanes);
+diff --git a/src/parallel/team.zig b/src/parallel/team.zig
+index be76590..8e8a63b 100644
+--- a/src/parallel/team.zig
++++ b/src/parallel/team.zig
+@@ -13,8 +13,10 @@ const generation_step: u32 = 4 * max_lanes;
+ const generation_mask: u32 = ~(generation_step - 1);
+ const stop_generation: u32 = generation_mask;
+ const second_fence: u32 = stop_generation - generation_step;
+ const first_fence: u32 = second_fence - generation_step;
++const cold_wake_ns: i96 = 20 * std.time.ns_per_us;
++const burst_gap_ns: i96 = 100 * std.time.ns_per_us;
+ const adaptive_spins: usize = switch (builtin.cpu.arch) {
+     .aarch64, .aarch64_be => 4096,
+     else => 512,
+ };
+@@ -70,8 +72,10 @@ pub fn Team(comptime Ctx: type) type {
+         background_lanes: usize = 0,
+         publication: Publication = .{},
+         generation: u32 = 0,
+         next_fence: u32 = first_fence,
++        deferred_rounds: u2 = 0,
++        deferred_at: i96 = 0,
+         running: bool = false,
+         fold_results_in_use: bool = false,
+         completions: [max_lanes]Completion = @splat(.{}),
+
+@@ -164,24 +168,26 @@ pub fn Team(comptime Ctx: type) type {
+             completion.store(generation, .release);
+             if (wake) io.futexWake(u32, &completion.raw, 1);
+         }
+
+-        fn publish(self: *Self, token: u32, wake_limit: usize, adaptive_width: usize) bool {
++        fn publish(self: *Self, token: u32, wake_limit: usize, adaptive_width: usize, defer_wake: bool) bool {
+             const word = &self.publication.token;
+             if (self.wait_policy == .adaptive) {
+                 var old = word.load(.monotonic);
+                 while (true) {
+                     const parked = old & parked_bit != 0;
+                     const use_tickets = parked and adaptive_width != 0;
++                    const defer_notification = use_tickets and defer_wake;
++                    const wait_mark = if (defer_notification) parked_bit else 0;
+                     const next = if (use_tickets)
+-                        (token & generation_mask) | ticket_bit | @as(u32, @intCast(adaptive_width))
++                        (token & generation_mask) | ticket_bit | wait_mark | @as(u32, @intCast(adaptive_width))
+                     else
+                         token;
+                     // Marking the wait and publishing the command use the
+                     // same word. Either the publisher wakes that worker or
+                     // the worker sees the new generation before it sleeps.
+                     old = word.cmpxchgWeak(old, next, .release, .monotonic) orelse {
+-                        if (parked) self.caller.pool.io.futexWake(u32, &word.raw, @intCast(self.background_lanes));
++                        if (parked and !defer_notification) self.caller.pool.io.futexWake(u32, &word.raw, @intCast(self.background_lanes));
+                         return use_tickets;
+                     };
+                 }
+             }
+@@ -211,19 +217,50 @@ pub fn Team(comptime Ctx: type) type {
+                 // Every worker must see a distinct fence before generations
+                 // can repeat. Fences alternate because inactive slots may
+                 // still contain the previous fence's acknowledgment.
+                 const fence = self.next_fence;
+-                _ = self.publish(fence | ticket_bit, self.background_lanes, 0);
++                _ = self.publish(fence | ticket_bit, self.background_lanes, 0, false);
+                 self.awaitCompletion(fence, self.background_lanes, self.wait_policy == .passive);
+                 self.next_fence = if (fence == first_fence) second_fence else first_fence;
+                 next = generation_step;
+             }
+             self.generation = next;
+             return next;
+         }
+
++        fn wakeParked(self: *Self) void {
++            const word = &self.publication.token;
++            _ = word.fetchAnd(~parked_bit, .monotonic);
++            self.caller.pool.io.futexWake(u32, &word.raw, @intCast(self.background_lanes));
++        }
++
++        noinline fn runParked(self: *Self, task: *Task, context: *anyopaque, background: usize, run: Run) void {
++            @branchHint(.cold);
++            const io = self.caller.pool.io;
++            const start = std.Io.Clock.Timestamp.now(io, .awake);
++            const recent = self.deferred_rounds != 0 and
++                start.raw.nanoseconds - self.deferred_at <= burst_gap_ns;
++            if (recent and self.deferred_rounds >= 2) {
++                self.wakeParked();
++                self.deferred_rounds = 0;
++                run(task, context, background);
++                return;
++            }
++
++            run(task, context, background);
++            const end = std.Io.Clock.Timestamp.now(io, .awake);
++            const unclaimed = self.publication.token.load(.monotonic) & width_mask;
++            if ((end.raw.nanoseconds - start.raw.nanoseconds) * @as(i96, unclaimed) >= cold_wake_ns) {
++                self.wakeParked();
++                self.deferred_rounds = 0;
++            } else {
++                self.deferred_rounds = if (recent) self.deferred_rounds + 1 else 1;
++                self.deferred_at = end.raw.nanoseconds;
++            }
++        }
++
+         /// Internal flat dispatch protocol. Call from the team's owner.
+-        pub fn dispatch(self: *Self, task: *Task, context: *anyopaque, lanes: usize, comptime run: Run) void {
++        pub fn dispatch(self: *Self, task: *Task, context: *anyopaque, lanes: usize, comptime defer_wake: bool, comptime run: Run) void {
+             std.debug.assert(!self.running and lanes > 1 and lanes <= self.laneCount());
+             self.running = true;
+             defer self.running = false;
+             const generation = self.nextGeneration();
+@@ -232,10 +269,10 @@ pub fn Team(comptime Ctx: type) type {
+                 ticket_bit | 1
+             else
+                 @intCast(background);
+             self.publication.command = .{ .run = run, .context = context };
+-            const assist = self.publish(generation | tag, if (tag == ticket_bit | 1) 1 else self.background_lanes, background);
+-            run(task, context, background);
++            const assist = self.publish(generation | tag, if (tag == ticket_bit | 1) 1 else self.background_lanes, background, defer_wake);
++            if (defer_wake and assist) self.runParked(task, context, background, run) else run(task, context, background);
+             if (assist) {
+                 // A worker delayed by wake-up or descheduling hasn't claimed
+                 // its slot yet. Run available slots on the owner's context.
+                 const word = &self.publication.token;
+@@ -318,9 +355,9 @@ pub fn withTeam(
+             job.job = .pending();
+         }
+     }
+     defer {
+-        if (team.background_lanes != 0) _ = team.publish(stop_generation | ticket_bit, team.background_lanes, 0);
++        if (team.background_lanes != 0) _ = team.publish(stop_generation | ticket_bit, team.background_lanes, 0, false);
+         for (jobs[0..team.expected]) |*job| {
+             if (job.job.handler != null) job.joinOrCall(&task, T.workerLoop);
+         }
+     }
+@@ -451,9 +488,9 @@ test "scoped adaptive dispatch runs each unclaimed slot once on the caller" {
+     var team = Team(void){ .caller = caller, .background_lanes = 3, .wait_policy = .adaptive };
+     // Model a parked team whose workers haven't returned from the wake yet.
+     team.publication.token.store(parked_bit, .monotonic);
+     var check = Check{ .caller = caller };
+-    team.dispatch(&task, &check, 4, Check.run);
++    team.dispatch(&task, &check, 4, true, Check.run);
+     try std.testing.expectEqual(@as([4]usize, @splat(1)), check.lanes);
+ }
+
+ test "scoped team fallback retains outstanding caller futures" {

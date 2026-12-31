@@ -19,6 +19,11 @@ const adaptive_spins: usize = switch (builtin.cpu.arch) {
     else => 512,
 };
 
+const assist_completion_spins: usize = switch (builtin.cpu.arch) {
+    .aarch64, .aarch64_be => 256,
+    else => 32,
+};
+
 pub const WaitPolicy = enum {
     /// Release idle CPU time between rounds.
     passive,
@@ -132,7 +137,17 @@ pub fn Team(comptime Ctx: type) type {
                 seen = generation;
                 const command = self.publication.command;
                 command.run(task, command.context, lane);
-                self.complete(io, lane, generation, policy == .passive or (policy == .adaptive and tag > ticket_bit));
+                if (policy == .adaptive and tag > ticket_bit) {
+                    const completion = &self.completions[lane].epoch;
+                    // Registering the wait and storing completion use the same
+                    // word. Either the publisher wakes the owner or the owner
+                    // observes completion before it can park.
+                    if (completion.swap(generation, .release) & parked_bit != 0) {
+                        io.futexWake(u32, &completion.raw, 1);
+                    }
+                } else {
+                    self.complete(io, lane, generation, policy == .passive);
+                }
             }
         }
 
@@ -204,6 +219,26 @@ pub fn Team(comptime Ctx: type) type {
             }
         }
 
+        noinline fn awaitAssistedCompletion(self: *Self, generation: u32, background: usize) void {
+            const io = self.caller.pool.io;
+            var spins = assist_completion_spins;
+            for (self.completions[0..background]) |*slot| {
+                const completion = &slot.epoch;
+                var old = completion.load(.acquire);
+                while (old != generation) {
+                    if (spins != 0) {
+                        spins -= 1;
+                        std.atomic.spinLoopHint();
+                    } else if (old & parked_bit != 0) {
+                        io.futexWaitUncancelable(u32, &completion.raw, old);
+                    } else if (completion.cmpxchgWeak(old, old | parked_bit, .monotonic, .monotonic) == null) {
+                        io.futexWaitUncancelable(u32, &completion.raw, old | parked_bit);
+                    }
+                    old = completion.load(.acquire);
+                }
+            }
+        }
+
         fn nextGeneration(self: *Self) u32 {
             var next = self.generation + generation_step;
             if (next == first_fence) {
@@ -249,8 +284,10 @@ pub fn Team(comptime Ctx: type) type {
                         continue;
                     };
                 }
+                self.awaitAssistedCompletion(generation, background);
+            } else {
+                self.awaitCompletion(generation, background, self.wait_policy == .passive);
             }
-            self.awaitCompletion(generation, background, assist or self.wait_policy == .passive);
         }
     };
 }
@@ -454,6 +491,47 @@ test "scoped adaptive dispatch runs each unclaimed slot once on the caller" {
     var check = Check{ .caller = caller };
     team.dispatch(&task, &check, 4, Check.run);
     try std.testing.expectEqual(@as([4]usize, @splat(1)), check.lanes);
+}
+
+test "scoped adaptive completion wakes the waiting owner" {
+    const T = Team(void);
+    const Check = struct {
+        team: *T,
+        started: std.Io.Event = .unset,
+
+        fn run(task: *core.Task(void), context: *anyopaque, lane: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const io = self.team.caller.pool.io;
+            if (lane == 0) {
+                std.debug.assert(task.worker != self.team.caller);
+                self.started.set(io);
+                const epoch = &self.team.completions[0].epoch;
+                while (epoch.load(.monotonic) & parked_bit == 0) std.atomic.spinLoopHint();
+            } else {
+                // Let the background worker claim slot zero before the
+                // owner can take any unclaimed slots.
+                self.started.waitUncancelable(io);
+            }
+        }
+
+        fn dispatch(team: *T, _: void) anyerror!void {
+            try std.testing.expectEqual(@as(usize, 2), team.laneCount());
+            var task = team.caller.beginFlat();
+            var check = @This(){ .team = team };
+            // Make the first publication use tickets even if the worker is
+            // still polling after admission.
+            team.publication.token.store(parked_bit, .monotonic);
+            team.dispatch(&task, &check, 2, run);
+            try std.testing.expectEqual(team.generation, team.completions[0].epoch.load(.acquire));
+        }
+    };
+    var pool = try core.Pool(void).init(std.testing.allocator, std.testing.io, .{ .workers = 1, .max_workers = 1 });
+    defer pool.deinit();
+    try pool.start();
+    if (pool.parallelWorkerCount() != 2) return error.SkipZigTest;
+    const caller = pool.claimFlatCaller().?;
+    defer pool.releaseCaller(caller);
+    try withTeam(caller, .{ .wait_policy = .adaptive, .startup_timeout_ns = std.time.ns_per_s }, {}, Check.dispatch);
 }
 
 test "scoped team fallback retains outstanding caller futures" {
