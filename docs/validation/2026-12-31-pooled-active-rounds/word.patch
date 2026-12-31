@@ -1,0 +1,377 @@
+--- a/src/scheduler/active_team.zig
++++ b/src/scheduler/active_team.zig
+@@ -1,8 +1,7 @@
+-//! Pool-owned coordinator for active teams. An acknowledged round releases
+-//! every worker's borrow of the command and its context. A worker polls this
+-//! coordinator between rounds and can rejoin the scheduler after scope exit.
++//! Pool-owned publication for an active scope. A worker borrows the scope's
++//! command only while its round bit is set. Between rounds it observes pool
++//! storage, so the owner can return after the last round acknowledgment.
+ const std = @import("std");
+-const builtin = @import("builtin");
+ 
+ pub const max_workers = if (@sizeOf(usize) >= 8) 32 else 0;
+ const reserved: u64 = 1 << 63;
+@@ -33,14 +32,16 @@
+             command: Command = undefined,
+         };
+ 
+-        pub const Completion = struct {
++        const Completion = struct {
+             epoch: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+         };
++        const ack_slots = @max(1, max_workers);
++
+         admitted: std.Io.Event = .unset,
+         publication: Publication = .{},
+         generation: u32 = 0,
+         next_fence: u32 = first_fence,
+-        completions: []Completion = &.{},
++        completions: [ack_slots]Completion = @splat(.{}),
+ 
+         pub fn open(self: *Self, count: usize) usize {
+             const previous = self.publication.token.fetchOr(reserved, .acq_rel);
+@@ -48,19 +49,12 @@
+             return count - @popCount(previous);
+         }
+ 
+-        pub fn holdsReservation(self: *const Self) bool {
+-            if (comptime max_workers == 0) return false;
+-            return self.publication.token.load(.monotonic) & reserved != 0;
+-        }
+-
+         pub fn accepts(self: *const Self, bit: usize) bool {
+-            if (comptime max_workers == 0) return false;
+             if (bit == 0) return false;
+             return self.publication.token.load(.monotonic) & (reserved | sealed) == reserved;
+         }
+ 
+         pub fn enlist(self: *Self, bit: usize) ?usize {
+-            if (comptime max_workers == 0) return null;
+             if (bit == 0) return null;
+             var previous = self.publication.token.load(.monotonic);
+             while (previous & (reserved | sealed) == reserved) {
+@@ -121,7 +115,6 @@
+             ready_epoch: *const std.atomic.Value(u32),
+             warm_spins: usize,
+         ) void {
+-            if (comptime max_workers == 0) unreachable;
+             const token = &self.publication.token;
+             const index: usize = @ctz(bit);
+             const completion = &self.completions[index].epoch;
+@@ -140,8 +133,6 @@
+                             const command = self.publication.command;
+                             command.run(task, command.context, rank);
+                         }
+-                        // From this point on the worker only reads pool
+-                        // storage, even if the caller closes this scope.
+                         completion.store(generation, .release);
+                     }
+                 } else if (word & reserved == 0) {
+@@ -177,10 +168,7 @@
+         noinline fn wrap(self: *Self, enrolled: usize, partial: bool) u32 {
+             const fence = self.next_fence;
+             const width = @popCount(enrolled);
+-            // The other lanes may have skipped old generations. Rebase
+-            // their observations too, alternating fences in case one was
+-            // last selected at the previous wrap.
+-            for (self.completions) |*slot| slot.epoch.store(0, .monotonic);
++            for (&self.completions) |*slot| slot.epoch.store(0, .monotonic);
+             self.publishToken(fence, enrolled, width, partial);
+             self.wait(enrolled, width, partial, fence);
+             self.next_fence = if (fence == first_fence) second_fence else first_fence;
+@@ -203,55 +191,3 @@
+         }
+     };
+ }
+-
+-test "active round fences include skipped physical lanes after partial admission" {
+-    if (builtin.single_threaded or builtin.cpu.arch.isWasm() or max_workers == 0) return error.SkipZigTest;
+-    const Probe = struct {
+-        const Frame = struct { sums: [2]usize = @splat(0) };
+-        value: usize,
+-
+-        fn run(task: *@This(), raw: *anyopaque, rank: usize) void {
+-            const frame: *Frame = @ptrCast(@alignCast(raw));
+-            frame.sums[rank] += task.value;
+-        }
+-    };
+-    const Mailbox = ActiveTeam(Probe);
+-    var completions: [3]Mailbox.Completion = @splat(.{});
+-    var mailbox = Mailbox{ .completions = &completions };
+-    var ready_epoch: std.atomic.Value(u32) = .init(0);
+-    var tasks = [2]Probe{ .{ .value = 11 }, .{ .value = 29 } };
+-    const enrolled = 0b101;
+-    try std.testing.expectEqual(@as(usize, 3), mailbox.open(3));
+-    try std.testing.expectEqual(@as(usize, 1), mailbox.enlist(1).?);
+-    try std.testing.expectEqual(@as(usize, enrolled), mailbox.enlist(4).?);
+-    try std.testing.expectEqual(@as(usize, enrolled), mailbox.seal(workerMask(3)));
+-    try std.testing.expect(mailbox.enlist(2) == null);
+-
+-    var threads: [2]std.Thread = undefined;
+-    var launched: usize = 0;
+-    defer {
+-        mailbox.close(enrolled);
+-        for (threads[0..launched]) |thread| thread.join();
+-    }
+-    for ([_]usize{ 1, 4 }, &tasks, &threads) |bit, *task, *thread| {
+-        thread.* = try std.Thread.spawn(.{}, Mailbox.runWorker, .{ &mailbox, task, bit, &ready_epoch, 128 });
+-        launched += 1;
+-    }
+-
+-    for (0..4) |_| {
+-        mailbox.generation = first_fence - 2;
+-        completions[2].epoch.store(1, .monotonic);
+-        var frame = Probe.Frame{};
+-        var stamp = mailbox.publish(enrolled, 1, true, &frame, Probe.run);
+-        mailbox.wait(enrolled, 1, true, stamp);
+-        const fence = mailbox.next_fence;
+-        stamp = mailbox.publish(enrolled, 1, true, &frame, Probe.run);
+-        mailbox.wait(enrolled, 1, true, stamp);
+-        try std.testing.expectEqual(@as(u32, 1), stamp);
+-        try std.testing.expectEqual(fence, completions[2].epoch.load(.acquire));
+-        try std.testing.expectEqual([2]usize{ 22, 0 }, frame.sums);
+-        stamp = mailbox.publish(enrolled, 2, true, &frame, Probe.run);
+-        mailbox.wait(enrolled, 2, true, stamp);
+-        try std.testing.expectEqual([2]usize{ 33, 29 }, frame.sums);
+-    }
+-}
+--- a/src/scheduler/pool.zig
++++ b/src/scheduler/pool.zig
+@@ -40,7 +40,6 @@
+         pub const FutureType = Future;
+         pub const TeamWork = team_handoff_mod.Work;
+         pub const max_active_workers = active_team_mod.max_workers;
+-        const ActiveTeam = active_team_mod.ActiveTeam(Task(Ctx));
+ 
+         allocator: std.mem.Allocator,
+         io: std.Io,
+@@ -85,10 +84,9 @@
+ 
+         execute_states: []ExecuteState,
+         execute_free: usize,
+-        /// Writers hold execute_free_lock. The pool mutex alone lets
+-        /// admission read the count because only state returns can race it.
+-        execute_free_count: std.atomic.Value(usize),
+-        /// Capacity held by the direct team, protected by the pool mutex.
++        /// Protected by execute_free_lock, like the list head.
++        execute_free_count: usize,
++        /// Capacity held by the direct team while it owns background lanes.
+         team_execute_count: usize = 0,
+         /// Pool-owned dispatch scratch for high-chunk flat calls. Each object
+         /// is exclusive while acquired; nested/concurrent calls fall back.
+@@ -102,7 +100,7 @@
+         execute_state_pressure: std.atomic.Value(bool) = .init(false),
+         placements: []WorkerPlacement,
+         team_handoff: team_handoff_mod.Handoff = .{},
+-        active_team: ActiveTeam,
++        active_team: active_team_mod.ActiveTeam(Task(Ctx)) = .{},
+         /// Protected by the pool mutex.
+         team_reserved: bool = false,
+ 
+@@ -155,10 +153,6 @@
+             errdefer allocator.free(caller_busy);
+             const execute_states = try allocator.alloc(ExecuteState, options.max_execute_states);
+             errdefer allocator.free(execute_states);
+-            const team_capacity = @min(background_count, execute_states.len, max_active_workers);
+-            const active_completions = try allocator.alloc(ActiveTeam.Completion, if (team_capacity < 2) 0 else team_capacity);
+-            errdefer allocator.free(active_completions);
+-            @memset(active_completions, .{});
+             const dispatch_scratch_bytes = options.dispatch_scratch_count *| options.dispatch_scratch_bytes;
+             const dispatch_scratch_buffers = try allocator.alignedAlloc(u8, .fromByteUnits(64), dispatch_scratch_bytes);
+             errdefer allocator.free(dispatch_scratch_buffers);
+@@ -224,9 +218,8 @@
+                     supports_background_threads,
+                 .pinned_cpus = pinned_cpus,
+                 .execute_states = execute_states,
+-                .active_team = .{ .completions = active_completions },
+                 .execute_free = if (execute_states.len != 0) 0 else no_execute_state,
+-                .execute_free_count = .init(execute_states.len),
++                .execute_free_count = execute_states.len,
+                 .dispatch_scratch_buffers = dispatch_scratch_buffers,
+                 .dispatch_scratch = dispatch_scratch,
+                 .ready_owners = ready_owners,
+@@ -346,7 +339,6 @@
+             if (self.caller_busy.len != 0) self.allocator.free(self.caller_busy);
+             if (self.pinned_cpus.len != 0) self.allocator.free(self.pinned_cpus);
+             if (self.execute_states.len != 0) self.allocator.free(self.execute_states);
+-            self.allocator.free(self.active_team.completions);
+             if (self.dispatch_scratch_buffers.len != 0) self.allocator.free(self.dispatch_scratch_buffers);
+             if (self.dispatch_scratch.len != 0) self.allocator.free(self.dispatch_scratch);
+             self.ready_owners.deinit();
+@@ -556,20 +548,19 @@
+             defer self.unlockExecuteFree();
+             state.next_free = self.execute_free;
+             self.execute_free = state.index;
+-            self.execute_free_count.store(self.execute_free_count.load(.monotonic) + 1, .monotonic);
++            self.execute_free_count += 1;
+         }
+ 
+         fn acquireExecuteState(self: *Self) ?*ExecuteState {
+             self.lockExecuteFree();
+             defer self.unlockExecuteFree();
+-            const free = self.execute_free_count.load(.monotonic);
+-            if (free == self.team_execute_count) {
++            if (self.execute_free_count == self.team_execute_count) {
+                 self.execute_state_pressure.store(true, .monotonic);
+                 return null;
+             }
+             const state = &self.execute_states[self.execute_free];
+             self.execute_free = state.next_free;
+-            self.execute_free_count.store(free - 1, .monotonic);
++            self.execute_free_count -= 1;
+             state.io = self.io;
+             return state;
+         }
+@@ -632,13 +623,11 @@
+             self.mutex.lockUncancelable(self.io);
+             defer self.mutex.unlock(self.io);
+ 
+-            const free = self.execute_free_count.load(.monotonic) - self.team_execute_count;
+-
+-            const reserved_lanes = if (self.team_reserved and self.active_team.holdsReservation())
+-                self.team_execute_count
+-            else
+-                self.team_handoff.remaining();
+-            const idle = @min(self.idle_workers.load(.monotonic), self.spawned_background -| reserved_lanes);
++            self.lockExecuteFree();
++            const free = self.execute_free_count - self.team_execute_count;
++            self.unlockExecuteFree();
++
++            const idle = @min(self.idle_workers.load(.monotonic), self.spawned_background -| self.team_handoff.remaining());
+             const held = self.execute_states.len - free;
+             // A joined job has returned its state. Its worker may still be
+             // returning to the scheduler and not yet counted as idle.
+@@ -672,23 +661,24 @@
+                 !owner.active.load(.monotonic) or !owner.job_head.isTail() or !owner.shared_head.isTail())
+                 return false;
+ 
+-            const free = self.execute_free_count.load(.monotonic);
+-            if (free != self.execute_states.len or count > free) return false;
++            self.lockExecuteFree();
++            if (self.execute_free_count != self.execute_states.len or count > self.execute_free_count) {
++                self.unlockExecuteFree();
++                return false;
++            }
+             self.team_execute_count = count;
++            self.unlockExecuteFree();
+             self.team_reserved = true;
+             return true;
+         }
+ 
+         pub fn kickstartActiveTeam(self: *Self, owner: *Worker(Ctx), count: usize) ?usize {
+-            if (count != self.spawned_background or count < 2 or count > self.active_team.completions.len) return null;
++            if (count != self.spawned_background or count < 2 or count > max_active_workers) return null;
+             self.mutex.lockUncancelable(self.io);
+             defer self.mutex.unlock(self.io);
+             if (!self.reserveTeamLocked(owner, count)) return null;
+             const cold = self.active_team.open(count);
+-            if (cold != 0) {
+-                @branchHint(.unlikely);
+-                self.wakeWorkersLocked(cold);
+-            }
++            self.wakeWorkersLocked(cold);
+             return cold;
+         }
+ 
+@@ -746,7 +736,9 @@
+ 
+         fn returnTeamStatesLocked(self: *Self, count: usize) void {
+             if (count == 0) return;
++            self.lockExecuteFree();
+             self.team_execute_count -= count;
++            self.unlockExecuteFree();
+ 
+             if (self.ready_owners.head != null) self.wakeWorkersLocked(count);
+         }
+@@ -932,7 +924,7 @@
+         }
+         try std.testing.expect(pool.ready_owners.head == null);
+         try std.testing.expectEqual(@as(usize, 8), pool.unreservedCapacity(8));
+-        try std.testing.expectEqual(states, pool.execute_free_count.load(.monotonic));
++        try std.testing.expectEqual(states, pool.execute_free_count);
+         for (callers, &tasks, &futures, 0..) |caller, *task, *slots, owner| {
+             try std.testing.expectEqual(@as(u64, owner * 10 + 2), slots[2].joinOrCall(task, Run.leaf));
+             pool.releaseCaller(caller);
+@@ -1238,8 +1230,3 @@
+         }
+     }
+ }
+-
+-test {
+-    _ = active_team_mod;
+-    _ = team_handoff_mod;
+-}
+--- a/src/parallel/team.zig
++++ b/src/parallel/team.zig
+@@ -382,11 +382,9 @@
+             std.debug.assert(!self.running and lanes > 1 and lanes <= self.laneCount());
+             self.running = true;
+             defer self.running = false;
+-            if (comptime PoolType.max_active_workers != 0) {
+-                if (self.active_participants != 0) {
+-                    self.dispatchActive(task, context, lanes - 1, run);
+-                    return;
+-                }
++            if (self.active_participants != 0) {
++                self.dispatchActive(task, context, lanes - 1, run);
++                return;
+             }
+             const generation = self.nextGeneration();
+             const background = lanes - 1;
+@@ -475,15 +473,13 @@
+ 
+     if (options.wait_policy == .active and options.startup_timeout_ns != 0) {
+         if (requested <= T.PoolType.max_active_workers) {
+-            if (comptime T.PoolType.max_active_workers != 0) {
+-                if (pool.kickstartActiveTeam(caller, requested)) |cold| {
+-                    const enrolled = pool.sealActiveTeam(requested, cold, options.startup_timeout_ns, scope_spins);
+-                    team.active_participants = enrolled;
+-                    team.expected = requested;
+-                    team.background_lanes = @popCount(enrolled);
+-                    defer pool.closeActiveTeam(enrolled);
+-                    return body(&team, shared);
+-                }
++            if (pool.kickstartActiveTeam(caller, requested)) |cold| {
++                const enrolled = pool.sealActiveTeam(requested, cold, options.startup_timeout_ns, scope_spins);
++                team.active_participants = enrolled;
++                team.expected = requested;
++                team.background_lanes = @popCount(enrolled);
++                defer pool.closeActiveTeam(enrolled);
++                return body(&team, shared);
+             }
+         } else {
+             const work = T.PoolType.TeamWork{
+@@ -507,22 +503,9 @@
+         }
+     }
+ 
+-    return withOfferedTeam(&team, options, requested, shared, body);
+-}
+-
+-noinline fn withOfferedTeam(
+-    team: anytype,
+-    options: Options,
+-    requested: usize,
+-    shared: anytype,
+-    comptime body: anytype,
+-) @typeInfo(@TypeOf(body)).@"fn".return_type.? {
+-    const T = @TypeOf(team.*);
+-    const caller = team.caller;
+-    const pool = caller.pool;
+     var task = caller.beginFlat();
+     var jobs: [max_lanes - 1]T.Future = undefined;
+-    for (jobs[0..requested]) |*job| job.initFork(&task, T.workerLoop, team);
++    for (jobs[0..requested]) |*job| job.initFork(&task, T.workerLoop, &team);
+     var tail: core.Future(@TypeOf(pool.*).Context, void, void) = undefined;
+     tail.initFork(&task, retain, {});
+     pool.kickstartAvailable(caller, requested, &team.expected);
+@@ -564,7 +547,7 @@
+             if (job.job.handler != null) job.joinOrCall(&task, T.workerLoop);
+         }
+     }
+-    return body(team, shared);
++    return body(&team, shared);
+ }
+ 
+ noinline fn tryWithOnDemand(

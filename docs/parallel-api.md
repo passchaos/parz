@@ -172,13 +172,15 @@ capacity throughout an operation.
 CPU time. `.adaptive` polls for a bounded interval before parking. When
 workers have parked, the caller can run unclaimed slots on its own worker
 context while they wake up. Active and adaptive scopes also poll briefly
-while waiting for startup and while joining a fully admitted team. A scope
-retains its admitted workers until exit.
-An active scope can publish one assignment to the pool's entire
-background team when all lanes are available. Workers leaving a direct
-scope briefly make themselves available for the next team. A new scope
-reserves those workers in one operation and waits for parked workers to
-claim their assignments, up to `startup_timeout_ns`.
+while waiting for startup. A scope retains its admitted workers until exit.
+
+On 64-bit targets, an active scope that reserves the entire idle pool
+can dispatch through pool-owned storage with two to 32 background lanes.
+Each round waits for its participating callbacks to finish. Scope exit
+then releases the capacity and the workers can briefly poll for the
+next scope. Admission still waits up to `startup_timeout_ns` for
+parked workers. The pool allocates the completion slots during
+`Pool.init`, bounded by the worker and execution-state budgets.
 
 An adaptive scope with `.startup = .on_demand` can reserve the whole idle
 pool and enter its body with the granted logical width. The first parallel

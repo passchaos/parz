@@ -110,6 +110,7 @@ pub fn Team(comptime Ctx: type) type {
         joined: std.atomic.Value(usize) = .init(0),
         ready: std.Io.Event = .unset,
         admitted_mask: usize = undefined,
+        active_participants: usize = 0,
         on_demand: ?*OnDemand = null,
         background_lanes: usize = 0,
         publication: Publication = .{},
@@ -381,6 +382,12 @@ pub fn Team(comptime Ctx: type) type {
             std.debug.assert(!self.running and lanes > 1 and lanes <= self.laneCount());
             self.running = true;
             defer self.running = false;
+            if (comptime PoolType.max_active_workers != 0) {
+                if (self.active_participants != 0) {
+                    self.dispatchActive(task, context, lanes - 1, run);
+                    return;
+                }
+            }
             const generation = self.nextGeneration();
             const background = lanes - 1;
             const tag: u32 = if (background == self.background_lanes) 0 else if (self.wait_policy == .passive and background == 1)
@@ -408,6 +415,15 @@ pub fn Team(comptime Ctx: type) type {
             } else {
                 self.awaitCompletion(generation, background, self.wait_policy == .passive);
             }
+        }
+
+        fn dispatchActive(self: *Self, task: *Task, context: *anyopaque, background: usize, comptime run: Run) void {
+            const enrolled = self.active_participants;
+            const partial = self.background_lanes != self.expected;
+            const mailbox = &self.caller.pool.active_team;
+            const generation = mailbox.publish(enrolled, background, partial, context, run);
+            run(task, context, background);
+            mailbox.wait(enrolled, background, partial, generation);
         }
     };
 }
@@ -458,29 +474,55 @@ pub fn withTeam(
     if (requested == 0) return body(&team, shared);
 
     if (options.wait_policy == .active and options.startup_timeout_ns != 0) {
-        const work = T.PoolType.TeamWork{
-            .context = @ptrCast(&team),
-            .run = T.directWorker,
-            .ready = &team.ready,
-            .warm_spins = scope_spins * 4,
-        };
-        if (pool.kickstartTeam(caller, requested, &work, false)) |cold| {
-            team.expected = requested;
-            for (team.completions[0 .. requested + 1]) |*slot| slot.epoch = .init(0);
-            if (cold != 0) waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns, options.wait_policy);
-            team.admitted_mask = pool.sealTeam(requested);
-            team.background_lanes = @popCount(team.admitted_mask);
-            defer {
-                if (team.background_lanes != 0) _ = team.publish(stop_generation | ticket_bit, team.background_lanes, 0);
-                pool.joinTeamHandoff(scope_spins);
+        if (requested <= T.PoolType.max_active_workers) {
+            if (comptime T.PoolType.max_active_workers != 0) {
+                if (pool.kickstartActiveTeam(caller, requested)) |cold| {
+                    const enrolled = pool.sealActiveTeam(requested, cold, options.startup_timeout_ns, scope_spins);
+                    team.active_participants = enrolled;
+                    team.expected = requested;
+                    team.background_lanes = @popCount(enrolled);
+                    defer pool.closeActiveTeam(enrolled);
+                    return body(&team, shared);
+                }
             }
-            return body(&team, shared);
+        } else {
+            const work = T.PoolType.TeamWork{
+                .context = @ptrCast(&team),
+                .run = T.directWorker,
+                .ready = &team.ready,
+                .warm_spins = scope_spins * 4,
+            };
+            if (pool.kickstartTeam(caller, requested, &work, false)) |cold| {
+                team.expected = requested;
+                for (team.completions[0 .. requested + 1]) |*slot| slot.epoch = .init(0);
+                if (cold != 0) waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns, options.wait_policy);
+                team.admitted_mask = pool.sealTeam(requested);
+                team.background_lanes = @popCount(team.admitted_mask);
+                defer {
+                    if (team.background_lanes != 0) _ = team.publish(stop_generation | ticket_bit, team.background_lanes, 0);
+                    pool.joinTeamHandoff(scope_spins);
+                }
+                return body(&team, shared);
+            }
         }
     }
 
+    return withOfferedTeam(&team, options, requested, shared, body);
+}
+
+noinline fn withOfferedTeam(
+    team: anytype,
+    options: Options,
+    requested: usize,
+    shared: anytype,
+    comptime body: anytype,
+) @typeInfo(@TypeOf(body)).@"fn".return_type.? {
+    const T = @TypeOf(team.*);
+    const caller = team.caller;
+    const pool = caller.pool;
     var task = caller.beginFlat();
     var jobs: [max_lanes - 1]T.Future = undefined;
-    for (jobs[0..requested]) |*job| job.initFork(&task, T.workerLoop, &team);
+    for (jobs[0..requested]) |*job| job.initFork(&task, T.workerLoop, team);
     var tail: core.Future(@TypeOf(pool.*).Context, void, void) = undefined;
     tail.initFork(&task, retain, {});
     pool.kickstartAvailable(caller, requested, &team.expected);
@@ -522,7 +564,7 @@ pub fn withTeam(
             if (job.job.handler != null) job.joinOrCall(&task, T.workerLoop);
         }
     }
-    return body(&team, shared);
+    return body(team, shared);
 }
 
 noinline fn tryWithOnDemand(
@@ -723,14 +765,14 @@ test "scoped team drains skipped lanes before reusing generations" {
         }
     };
 
-    var pool = try core.Pool(void).init(std.testing.allocator, std.testing.io, .{ .workers = 3, .max_workers = 3 });
+    var pool = try core.Pool(void).init(std.testing.allocator, std.testing.io, .{ .workers = 4, .max_workers = 4 });
     defer pool.deinit();
     try pool.start();
-    if (pool.parallelWorkerCount() != 4) return error.SkipZigTest;
+    if (pool.parallelWorkerCount() != 5) return error.SkipZigTest;
     const caller = pool.claimFlatCaller().?;
     defer pool.releaseCaller(caller);
     for ([_]WaitPolicy{ .passive, .active, .adaptive }) |policy| {
-        try withTeam(caller, .{ .wait_policy = policy, .startup_timeout_ns = std.time.ns_per_s }, {}, Check.run);
+        try withTeam(caller, .{ .max_workers = 4, .wait_policy = policy, .startup_timeout_ns = std.time.ns_per_s }, {}, Check.run);
     }
 }
 

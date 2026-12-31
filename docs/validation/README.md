@@ -5,6 +5,9 @@ summaries where applicable, and raw logs, patches, or assembly snapshots. The
 reports describe the code state and host at measurement time; re-run the
 benchmarks to verify a claim on another machine.
 
+- Active scope latency, resident controls, and OpenMP/Rayon comparisons
+  on three devices.
+  [2026-12-31 pool-owned rounds](2026-12-31-pooled-active-rounds/README.md)
 - The first round after idle, the eager hot path, and same-kernel
   comparisons with OpenMP and Rayon on three devices.
   [2026-12-31 on-demand admission for adaptive scopes](2026-12-31-on-demand-scopes/README.md)
