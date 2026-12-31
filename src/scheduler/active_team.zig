@@ -34,6 +34,11 @@ pub fn ActiveTeam(comptime Task: type) type {
         };
 
         pub const Completion = @import("team_slot.zig").Slot;
+        pub const Standby = struct {
+            io: std.Io,
+            active_callers: *const std.atomic.Value(usize),
+            max_ns: i96,
+        };
         admitted: std.Io.Event = .unset,
         publication: Publication = .{},
         generation: u32 = 0,
@@ -41,7 +46,7 @@ pub fn ActiveTeam(comptime Task: type) type {
         completions: []Completion = &.{},
 
         pub fn open(self: *Self, count: usize) usize {
-            const previous = self.publication.token.fetchOr(reserved, .acq_rel);
+            const previous = self.publication.token.fetchOr(reserved, .seq_cst);
             std.debug.assert(previous & (reserved | sealed) == 0);
             return count - @popCount(previous);
         }
@@ -49,6 +54,13 @@ pub fn ActiveTeam(comptime Task: type) type {
         pub fn holdsReservation(self: *const Self) bool {
             if (comptime max_workers == 0) return false;
             return self.publication.token.load(.monotonic) & reserved != 0;
+        }
+
+        pub fn standbyCount(self: *const Self) usize {
+            if (comptime max_workers == 0) return 0;
+            const word = self.publication.token.load(.monotonic);
+            if (word & reserved != 0) return 0;
+            return @popCount(word & lanes_mask);
         }
 
         pub fn accepts(self: *const Self, bit: usize) bool {
@@ -118,6 +130,7 @@ pub fn ActiveTeam(comptime Task: type) type {
             bit: usize,
             ready_epoch: *const std.atomic.Value(u32),
             warm_spins: usize,
+            standby: ?Standby,
         ) void {
             if (comptime max_workers == 0) unreachable;
             const token = &self.publication.token;
@@ -125,6 +138,7 @@ pub fn ActiveTeam(comptime Task: type) type {
             var seen: u32 = 0;
             var seen_ready = ready_epoch.load(.monotonic);
             var spins = warm_spins;
+            var standby_start: ?std.Io.Timestamp = null;
             while (true) {
                 const word = token.load(.acquire);
                 const generation = @as(u32, @truncate(word >> generation_shift)) & generation_mask;
@@ -141,16 +155,43 @@ pub fn ActiveTeam(comptime Task: type) type {
                         // storage, even if the caller closes this scope.
                         self.completions[rank].epoch.store(generation, .release);
                     }
+                    spins = warm_spins;
+                    standby_start = null;
+                    continue;
                 } else if (word & reserved == 0) {
-                    if (spins == 0 or ready_epoch.load(.monotonic) != seen_ready) {
+                    if (ready_epoch.load(.monotonic) != seen_ready) {
                         if (self.tryLeave(bit)) return;
                         seen_ready = ready_epoch.load(.monotonic);
                         spins = warm_spins;
+                        standby_start = null;
+                    } else if (spins == 0) {
+                        var stay = false;
+                        if (standby) |cfg| {
+                            if (cfg.active_callers.load(.monotonic) != 0) {
+                                const now = std.Io.Clock.awake.now(cfg.io);
+                                if (standby_start) |start| {
+                                    stay = start.durationTo(now).nanoseconds < cfg.max_ns;
+                                } else {
+                                    standby_start = now;
+                                    stay = true;
+                                }
+                            }
+                        }
+                        if (stay) {
+                            spins = warm_spins;
+                        } else if (self.tryLeave(bit)) {
+                            return;
+                        } else {
+                            seen_ready = ready_epoch.load(.monotonic);
+                            spins = warm_spins;
+                            standby_start = null;
+                        }
                     } else {
                         spins -= 1;
                     }
                 } else {
                     spins = warm_spins;
+                    standby_start = null;
                 }
                 std.atomic.spinLoopHint();
             }
@@ -222,7 +263,7 @@ test "active round fences include skipped physical lanes after partial admission
         for (threads[0..launched]) |thread| thread.join();
     }
     for ([_]usize{ 1, 4 }, &tasks, &threads) |bit, *task, *thread| {
-        thread.* = try std.Thread.spawn(.{}, Mailbox.runWorker, .{ &mailbox, task, bit, &ready_epoch, 128 });
+        thread.* = try std.Thread.spawn(.{}, Mailbox.runWorker, .{ &mailbox, task, bit, &ready_epoch, 128, null });
         launched += 1;
     }
 

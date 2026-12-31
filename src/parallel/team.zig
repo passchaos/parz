@@ -29,6 +29,10 @@ const scope_spins: usize = switch (builtin.cpu.arch) {
     .aarch64, .aarch64_be => 4096,
     else => 128,
 };
+const active_admission_spins: usize = switch (builtin.cpu.arch) {
+    .aarch64, .aarch64_be => 65536,
+    else => 4096,
+};
 pub const WaitPolicy = enum {
     /// Release idle CPU time between rounds.
     passive,
@@ -428,7 +432,7 @@ pub fn withTeam(
         if (requested <= T.PoolType.max_active_workers) {
             if (comptime T.PoolType.max_active_workers != 0) {
                 if (pool.kickstartActiveTeam(caller, requested)) |cold| {
-                    const enrolled = pool.sealActiveTeam(requested, cold, options.startup_timeout_ns, scope_spins);
+                    const enrolled = pool.sealActiveTeam(requested, cold, options.startup_timeout_ns, active_admission_spins);
                     team.active_participants = enrolled;
                     team.expected = requested;
                     team.background_lanes = @popCount(enrolled);

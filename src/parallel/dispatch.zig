@@ -12,6 +12,7 @@ const Scratch = @import("scratch.zig").Scratch;
 const ScratchLease = @import("scratch.zig").Lease;
 const ChunkCursor = @import("planning.zig").ChunkCursor;
 const dynamicClaimBatch = @import("planning.zig").dynamicClaimBatch;
+const Shape = @import("../scheduler/adaptive_team.zig").Shape;
 
 const stack_bytes = 4096;
 const StaticInput = struct { state: *anyopaque, lane: usize };
@@ -90,7 +91,7 @@ pub noinline fn dispatchRange(
     const allocator = lease.allocator;
     const results = try allocator.alloc(anyerror!void, chunks);
     defer allocator.free(results);
-    try runLanes(pool, task, team, Input, runner, count, lanes, schedule, results, allocator, exec);
+    try runLanes(pool, task, team, Input, runner, count, lanes, schedule, results, allocator, scratch == null, exec);
     for (results) |result| try result;
 }
 
@@ -116,7 +117,7 @@ pub noinline fn dispatchFold(
     const allocator = lease.allocator;
     const results = try allocator.alloc(anyerror!T, chunks);
     defer allocator.free(results);
-    try runLanes(pool, task, team, Input, runner, count, lanes, schedule, results, allocator, exec);
+    try runLanes(pool, task, team, Input, runner, count, lanes, schedule, results, allocator, scratch == null, exec);
     var total = identity;
     for (results) |result| total = combine(total, try result);
     return total;
@@ -124,7 +125,7 @@ pub noinline fn dispatchFold(
 
 /// Without callback errors or cancellation, store only values and use the
 /// plain-return chunk callback. Allocation errors still propagate to callers.
-pub noinline fn dispatchFoldValue(
+pub inline fn dispatchFoldValue(
     pool: anytype,
     task: anytype,
     team: anytype,
@@ -147,16 +148,117 @@ pub noinline fn dispatchFoldValue(
                 return foldStaticTeam(task, team, T, Input, runner, count, lanes, identity, exec, combine);
             }
         }
+    } else {
+        const TeamSlot = @TypeOf(pool.*).TeamSlot;
+        if (comptime @sizeOf(T) <= @sizeOf(TeamSlot.Result) and @alignOf(T) <= @alignOf(TeamSlot.Result)) {
+            if (scratch == null and schedule == .static and chunks == lanes and lanes > 2 and
+                lanes <= pool.parallelWorkerCount() and
+                pool.tryOpenDirectAdaptive(task.worker, pool.spawned_background))
+            {
+                defer pool.closeAdaptiveTeam();
+                return foldStaticAdaptive(pool, task, T, Input, runner, count, lanes, identity, exec, combine);
+            }
+        }
     }
+    return dispatchFoldValueSlow(pool, task, team, T, Input, runner, count, chunks, lanes, schedule, scratch, identity, exec, combine);
+}
+
+noinline fn dispatchFoldValueSlow(
+    pool: anytype,
+    task: anytype,
+    team: anytype,
+    comptime T: type,
+    comptime Input: type,
+    runner: anytype,
+    count: usize,
+    chunks: usize,
+    lanes: usize,
+    schedule: Schedule,
+    scratch: ?*Scratch,
+    identity: T,
+    comptime exec: anytype,
+    comptime combine: anytype,
+) anyerror!T {
     var fallback = std.heap.stackFallback(stack_bytes, pool.allocator);
     var lease = acquireStorage(pool, scratch, T, @TypeOf(team) == void, chunks, lanes, schedule, &fallback);
     defer lease.deinit();
     const allocator = lease.allocator;
     const results = try allocator.alloc(T, chunks);
     defer allocator.free(results);
-    try runLanes(pool, task, team, Input, runner, count, lanes, schedule, results, allocator, exec);
+    try runLanes(pool, task, team, Input, runner, count, lanes, schedule, results, allocator, scratch == null, exec);
     var total = identity;
     for (results) |result| total = combine(total, result);
+    return total;
+}
+
+fn dispatchAdaptive(
+    pool: anytype,
+    task: anytype,
+    context: *anyopaque,
+    lanes: usize,
+    shape: ?Shape,
+    comptime run: *const fn (@TypeOf(task), *anyopaque, usize) void,
+) void {
+    var remaining = lanes;
+    const cold = if (builtin.os.tag == .macos and shape != null)
+        pool.adaptive_team.coldPlan(lanes - 1, shape.?, run, pool.io)
+    else
+        @TypeOf(pool.adaptive_team).Cold{};
+    if (cold.start) |start| {
+        const budget = @TypeOf(pool.adaptive_team).max_local_work_ns;
+        while (remaining != 0) {
+            remaining -= 1;
+            run(task, context, remaining);
+            if (remaining > 1) {
+                const elapsed = start.durationTo(std.Io.Clock.awake.now(pool.io)).nanoseconds;
+                if (elapsed * @as(i96, @intCast(lanes)) > budget * @as(i96, @intCast(lanes - remaining)))
+                    break;
+            }
+        }
+        if (remaining != 0) pool.adaptive_team.recordCold(lanes - 1, shape.?, run, true);
+        if (remaining == 0) return;
+    }
+    const width = remaining - 1;
+    const round = pool.adaptive_team.publish(width, pool.spawned_background, context, shape, run);
+    if (round.wake_count != 0) pool.wakeAdaptiveTeam(round.wake_count);
+    pool.adaptive_team.assist(task, width, round, context, shape, run, pool.io, cold.sample);
+}
+
+fn foldStaticAdaptive(
+    pool: anytype,
+    task: anytype,
+    comptime T: type,
+    comptime Input: type,
+    runner: anytype,
+    count: usize,
+    lanes: usize,
+    identity: T,
+    comptime exec: anytype,
+    comptime combine: anytype,
+) T {
+    const Task = @TypeOf(task.*);
+    const State = struct {
+        slots: [*]@TypeOf(pool.*).TeamSlot,
+        runner: @TypeOf(runner),
+        size: usize,
+        extra: usize,
+
+        fn run(t: *Task, raw: *anyopaque, index: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const start = index * self.size + @min(index, self.extra);
+            const chunk = Chunk{ .start = start, .end = start + self.size + @intFromBool(index < self.extra) };
+            const result: *T = @ptrCast(&self.slots[index].result.bytes);
+            result.* = t.call(T, exec, Input{ .runner = self.runner, .chunk = chunk });
+        }
+    };
+    const slots = pool.adaptive_team.completions.ptr;
+    var state = State{ .slots = slots, .runner = runner, .size = count / lanes, .extra = count % lanes };
+    dispatchAdaptive(pool, task, &state, lanes, .{ .items = count, .chunks = lanes }, State.run);
+    var total = identity;
+    for (slots[0..lanes]) |*slot| {
+        const result: *const T = @ptrCast(&slot.result.bytes);
+        total = combine(total, result.*);
+    }
     return total;
 }
 
@@ -217,6 +319,7 @@ fn runLanes(
     schedule: Schedule,
     results: anytype,
     allocator: std.mem.Allocator,
+    allow_direct: bool,
     comptime exec: anytype,
 ) anyerror!void {
     const Result = @typeInfo(@TypeOf(results)).pointer.child;
@@ -228,8 +331,8 @@ fn runLanes(
     }
 
     return switch (schedule) {
-        .dynamic => runDynamicLanes(pool, task, team, Input, runner, count, lanes, results, allocator, exec),
-        .static => runStaticLanes(pool, task, team, Input, runner, count, lanes, results, allocator, exec),
+        .dynamic => runDynamicLanes(pool, task, team, Input, runner, count, lanes, results, allocator, allow_direct, exec),
+        .static => runStaticLanes(pool, task, team, Input, runner, count, lanes, results, allocator, allow_direct, exec),
     };
 }
 
@@ -243,6 +346,7 @@ fn runDynamicLanes(
     lanes: usize,
     results: anytype,
     allocator: std.mem.Allocator,
+    allow_direct: bool,
     comptime exec: anytype,
 ) anyerror!void {
     const P = @TypeOf(pool.*);
@@ -256,34 +360,54 @@ fn runDynamicLanes(
         next: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(0),
     };
     const State = struct {
+        const fast_chunk_ns: i96 = 1000;
+
         runner: Runner,
         results: []Result,
+        io: std.Io,
         size: usize,
         extra: usize,
-        claim_batch: usize,
-        bulk_groups: usize,
-        tail_offset: usize,
+        lanes: usize,
+        max_batch: usize,
+        tail_start: usize,
         cursor: Cursor = .{},
 
         fn run(t: *Task, raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (self.bulk_groups == 0) {
+            if (self.max_batch == 1) {
                 while (true) {
                     const index = self.cursor.next.fetchAdd(1, .monotonic);
                     if (index >= self.results.len) return;
                     self.execute(t, index);
                 }
             }
-            const claim_count = self.results.len - self.tail_offset;
+            var batch: usize = 1;
+            var last_time = std.Io.Clock.awake.now(self.io);
             while (true) {
-                const claim = self.cursor.next.fetchAdd(1, .monotonic);
-                if (claim < self.bulk_groups) {
-                    // Spread each batch across the bulk so a run of adjacent
-                    // expensive chunks can be claimed by different lanes.
-                    for (0..self.claim_batch) |stripe| self.execute(t, claim + stripe * self.bulk_groups);
+                var claim_size = batch;
+                if (claim_size > 1) {
+                    const cur = self.cursor.next.load(.monotonic);
+                    if (cur >= self.tail_start) {
+                        claim_size = 1;
+                    } else {
+                        const remaining = self.tail_start - cur;
+                        claim_size = @min(claim_size, @max(@as(usize, 1), remaining / self.lanes));
+                    }
+                }
+                const first = self.cursor.next.fetchAdd(claim_size, .monotonic);
+                if (first >= self.results.len) return;
+                const end = @min(first +| claim_size, self.results.len);
+                for (first..end) |index| self.execute(t, index);
+                if (first >= self.tail_start) continue;
+                const now = std.Io.Clock.awake.now(self.io);
+                const elapsed_ns = last_time.durationTo(now).nanoseconds;
+                last_time = now;
+                const ran_ns = @as(i96, @intCast(end - first)) * fast_chunk_ns;
+                if (elapsed_ns < ran_ns) {
+                    const mult: usize = if (elapsed_ns * 4 < ran_ns) 4 else 2;
+                    batch = @min(self.max_batch, batch * mult);
                 } else {
-                    if (claim >= claim_count) return;
-                    self.execute(t, claim + self.tail_offset);
+                    batch = 1;
                 }
             }
         }
@@ -294,26 +418,31 @@ fn runDynamicLanes(
             self.results[index] = t.call(Result, exec, Input{ .runner = self.runner, .chunk = chunk });
         }
     };
-    const claim_batch = dynamicClaimBatch(results.len, lanes);
-    // Leave at least two single-chunk claims per lane at the end of the bulk
-    // so finishing lanes can take work without reserving another full batch.
-    const bulk_groups = if (claim_batch == 1) 0 else (results.len -| (lanes *| 2)) / claim_batch;
+    const max_batch = dynamicClaimBatch(results.len, lanes);
     var state = State{
         .runner = runner,
         .results = results,
+        .io = pool.io,
         .size = count / results.len,
         .extra = count % results.len,
-        .claim_batch = claim_batch,
-        .bulk_groups = bulk_groups,
-        .tail_offset = bulk_groups * (claim_batch - 1),
+        .lanes = lanes,
+        .max_batch = max_batch,
+        .tail_start = results.len -| (lanes *| 2),
+    };
+    const TeamRun = struct {
+        fn run(t: *Task, raw: *anyopaque, _: usize) void {
+            State.run(t, raw);
+        }
     };
     if (comptime @TypeOf(team) != void) {
-        const TeamRun = struct {
-            fn run(t: *Task, raw: *anyopaque, _: usize) void {
-                State.run(t, raw);
-            }
-        };
         team.dispatch(task, &state, lanes, TeamRun.run);
+        return;
+    }
+    if (allow_direct and lanes > 2 and lanes <= pool.parallelWorkerCount() and
+        pool.tryOpenDirectAdaptive(task.worker, pool.spawned_background))
+    {
+        defer pool.closeAdaptiveTeam();
+        dispatchAdaptive(pool, task, &state, lanes, null, TeamRun.run);
         return;
     }
     const Fut = core.Future(P.Context, *anyopaque, void);
@@ -335,6 +464,7 @@ fn runStaticLanes(
     lanes: usize,
     results: anytype,
     allocator: std.mem.Allocator,
+    allow_direct: bool,
     comptime exec: anytype,
 ) anyerror!void {
     const P = @TypeOf(pool.*);
@@ -376,13 +506,20 @@ fn runStaticLanes(
         .span_size = results.len / lanes,
         .span_extra = results.len % lanes,
     };
+    const TeamRun = struct {
+        fn run(t: *Task, raw: *anyopaque, lane: usize) void {
+            LaneExec.run(t, .{ .state = raw, .lane = lane });
+        }
+    };
     if (comptime @TypeOf(team) != void) {
-        const TeamRun = struct {
-            fn run(t: *Task, raw: *anyopaque, lane: usize) void {
-                LaneExec.run(t, .{ .state = raw, .lane = lane });
-            }
-        };
         team.dispatchStatic(task, &state, lanes, .{ .items = count, .chunks = results.len }, TeamRun.run);
+        return;
+    }
+    if (allow_direct and lanes > 2 and lanes <= pool.parallelWorkerCount() and
+        pool.tryOpenDirectAdaptive(task.worker, pool.spawned_background))
+    {
+        defer pool.closeAdaptiveTeam();
+        dispatchAdaptive(pool, task, &state, lanes, .{ .items = count, .chunks = results.len }, TeamRun.run);
         return;
     }
     const Fut = core.Future(P.Context, StaticInput, void);
@@ -751,4 +888,60 @@ test "dispatch scratch fit accounts for both alignments and zero-sized allocatio
     try std.testing.expect(!fits(bytes[1..23], results, futures));
     try std.testing.expect(fits(bytes[1..8], results, Allocation.of(u64, 0)));
     try std.testing.expect(!fits(bytes[1..7], results, Allocation.of(u64, 0)));
+}
+
+test "adaptive dynamic batching and direct adaptive static folds are deterministic across worker counts" {
+    const Run = struct {
+        fn skewedRange(_: *core.Worker(void), _: void, chunk: Chunk) u64 {
+            var total: u64 = 0;
+            for (chunk.start..chunk.end) |i| {
+                var x: u64 = @intCast(i +% 1);
+                const rounds: usize = if (i < 512) 48 else 2;
+                for (0..rounds) |_| {
+                    x = x *% 6364136223846793005 +% 1442695040888963407;
+                    x ^= x >> 17;
+                }
+                total +%= x;
+            }
+            return total;
+        }
+        fn orderedCombine(a: u64, b: u64) u64 {
+            // Non-commutative combine verifies chunk-index ordering.
+            return (a *% 1315423911) ^ (b +% 0x9e3779b97f4a7c15);
+        }
+    };
+    const count: usize = 4096;
+    for ([_]Schedule{ .static, .dynamic }) |schedule| {
+        for ([_]usize{ 1, 16, 63 }) |chunks_per_worker| {
+            var reference: ?u64 = null;
+            for (0..6) |workers| {
+                var pool = try core.Pool(void).init(std.testing.allocator, std.testing.io, .{
+                    .workers = workers,
+                    .max_workers = workers,
+                    .max_callers = 1,
+                });
+                defer pool.deinit();
+                try pool.start();
+                const lanes = pool.parallelWorkerCount();
+                const chunks = @min(count, lanes * chunks_per_worker);
+                var expected: u64 = 0;
+                var cursor = ChunkCursor.init(count, chunks);
+                for (0..chunks) |_| {
+                    expected = Run.orderedCombine(expected, Run.skewedRange(undefined, {}, cursor.next()));
+                }
+                for (0..5) |_| {
+                    const actual = try api.parallelFoldRangeInfallible(&pool, u64, {}, count, .{
+                        .serial_threshold = 0,
+                        .min_chunk = 1,
+                        .max_chunks = chunks,
+                        .chunks_per_worker = chunks_per_worker,
+                        .schedule = schedule,
+                    }, 0, Run.skewedRange, Run.orderedCombine);
+                    try std.testing.expectEqual(expected, actual);
+                }
+                if (workers == 0) reference = expected;
+            }
+            try std.testing.expect(reference != null);
+        }
+    }
 }

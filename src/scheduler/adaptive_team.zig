@@ -20,8 +20,8 @@ const generation_shift = 15;
 const parked_bit: u32 = 1 << 31;
 const generation_limit: u32 = @min(std.math.maxInt(usize) >> generation_shift, parked_bit - 1);
 const warm_spins: usize = switch (builtin.cpu.arch) {
-    .aarch64, .aarch64_be => 4096,
-    else => 512,
+    .aarch64, .aarch64_be => if (builtin.os.tag == .macos) 8192 else 512,
+    else => 384,
 };
 
 fn generationOf(word: usize) u32 {
@@ -60,7 +60,7 @@ pub fn AdaptiveTeam(comptime Task: type) type {
         // Other targets keep the one-worker notification and ticket relay.
         const measure_wake = builtin.os.tag == .linux;
         const wake_all_limit = 8;
-        const min_span_ns = 2500;
+        const min_span_ns = 1500;
         const darwin = builtin.os.tag == .macos;
         const cold_gap_ns = 200 * std.time.ns_per_us;
         pub const max_local_work_ns = 16 * std.time.ns_per_us;
@@ -70,7 +70,7 @@ pub fn AdaptiveTeam(comptime Task: type) type {
             start: ?std.Io.Timestamp = null,
             sample: bool = false,
         };
-        const refresh_interval = 8;
+        const refresh_interval = 32;
 
         pub const Entry = struct { ticket: ?Ticket };
 
@@ -85,13 +85,19 @@ pub fn AdaptiveTeam(comptime Task: type) type {
         burst: if (darwin) u8 else void = if (darwin) 0 else {},
 
         pub fn open(self: *Self) void {
-            _ = self.token.fetchOr(open_bit, .monotonic);
+            _ = self.token.fetchOr(open_bit, .seq_cst);
         }
 
         pub fn close(self: *Self) void {
             // Keep the count of workers polling pool-owned storage. Those
             // workers can take part in the next scope or drop their count.
             _ = self.token.fetchAnd(present_mask, .release);
+        }
+
+        pub fn standbyCount(self: *const Self) usize {
+            const word = self.token.load(.monotonic);
+            if (word & open_bit != 0) return 0;
+            return (word & present_mask) / present_step;
         }
 
         pub fn coldPlan(self: *Self, width: usize, shape: Shape, run: Run, io: std.Io) Cold {
@@ -155,7 +161,12 @@ pub fn AdaptiveTeam(comptime Task: type) type {
                     can_sample and self.observation.matches(shape.?, width, run)
                 else
                     false;
-                const wide = if (comptime measure_wake) matches and self.observation.wide else false;
+                const darwin_wide = if (comptime darwin)
+                    shape != null and present == 0 and width == workers and width >= 2 and
+                        self.observation.matches(shape.?, width, run) and self.observation.wide
+                else
+                    false;
+                const wide = (if (comptime measure_wake) matches and self.observation.wide else false) or darwin_wide;
                 const sample = if (comptime measure_wake)
                     can_sample and (!matches or self.observation.until_refresh == 0)
                 else
@@ -220,7 +231,11 @@ pub fn AdaptiveTeam(comptime Task: type) type {
         }
 
         pub fn runWorker(self: *Self, task: *Task, index: usize, entry: Entry, pool: anytype) u32 {
-            if (entry.ticket) |ticket| self.runTicket(task, ticket, pool);
+            var seen_ready = pool.readyEpoch();
+            if (entry.ticket) |ticket| {
+                self.runTicket(task, ticket, pool);
+                seen_ready = pool.readyEpoch();
+            }
             var spins = warm_spins;
             const local = &self.completions[index].epoch;
             while (true) {
@@ -231,6 +246,7 @@ pub fn AdaptiveTeam(comptime Task: type) type {
                     if (width != 0) {
                         const ticket = self.claim(word, true) orelse continue;
                         self.runTicket(task, ticket, pool);
+                        seen_ready = pool.readyEpoch();
                         spins = warm_spins;
                         continue;
                     }
@@ -241,10 +257,20 @@ pub fn AdaptiveTeam(comptime Task: type) type {
                     const command = self.command;
                     command.run(task, command.context, index);
                     local.store(generation, .release);
+                    seen_ready = pool.readyEpoch();
                     spins = warm_spins;
                     continue;
                 }
-                if (spins == 0) {
+                const current_ready = pool.readyEpoch();
+                var other_wake = false;
+                if (current_ready != seen_ready) {
+                    if (current_ready & 3 == 2) {
+                        seen_ready = current_ready;
+                    } else if (word & open_bit == 0) {
+                        other_wake = true;
+                    }
+                }
+                if (spins == 0 or other_wake) {
                     // A publisher sees either our departure or a worker
                     // still checking the same word for its assigned lane.
                     if (self.token.cmpxchgWeak(word, word - present_step, .release, .monotonic) == null) return generation;
@@ -344,6 +370,9 @@ test "adaptive rounds clear stale completions when the generation wraps" {
         io: std.Io,
 
         pub fn relayAdaptiveTeam(_: @This(), _: u32) void {}
+        pub fn readyEpoch(_: @This()) u32 {
+            return 0;
+        }
     };
     const Harness = struct {
         fn workerMain(mailbox: *Mailbox, task: *Probe, index: usize, scheduler: Scheduler) void {

@@ -44,6 +44,8 @@ pub fn Worker(comptime Ctx: type) type {
         /// Per-lane copy of the pool pacing policy. Keeps the hot tick path
         /// from touching shared pool state when adaptive pacing is disabled.
         pacing_enabled: bool = false,
+        /// Bounded recursion depth for cooperative helping inside waitForJob.
+        help_depth: u8 = 0,
 
         pub fn context(self: *Self) *Ctx {
             return &self.ctx;
@@ -51,6 +53,9 @@ pub fn Worker(comptime Ctx: type) type {
 
         pub fn begin(self: *Self) Task(Ctx) {
             if (self.active.load(.monotonic)) self.pool.requestHeartbeat();
+            if (self.pacing_enabled and self.heartbeat.load(.monotonic) == heartbeat_idle) {
+                self.heartbeat.store(heartbeat_pacing, .monotonic);
+            }
             return self.beginFlat();
         }
 
@@ -80,13 +85,14 @@ pub fn Worker(comptime Ctx: type) type {
                 if (!self.hasExcessWork()) return;
                 if (!self.pool.heartbeat_demand.load(.monotonic))
                     self.pool.requestPacing();
-                // Offer the batch on the next tick instead of waiting for the
-                // heartbeat round trip. The heartbeat still paces lanes that
-                // do not tick (for example while running a long serial leaf).
-                self.heartbeat.store(heartbeat_share, .monotonic);
+                // Drop back to heartbeat_idle after this initial offer so the
+                // rest of the recursive tree stays on the single-load fast path
+                // until the next heartbeat tick requests another share.
+                self.heartbeat.store(heartbeat_idle, .monotonic);
+                self.maybeShare();
                 return;
             }
-            self.heartbeat.store(if (self.pacing_enabled) heartbeat_pacing else heartbeat_idle, .monotonic);
+            self.heartbeat.store(heartbeat_idle, .monotonic);
             self.maybeShare();
         }
 
@@ -109,13 +115,16 @@ pub fn Worker(comptime Ctx: type) type {
         fn maybeShare(self: *Self) void {
             if (@atomicLoad(?*anyopaque, &self.shared_head.next_or_null, .acquire) != null) return;
             if (self.job_head.isTail()) return;
-            const idle = self.pool.idle_workers.load(.monotonic);
+            const idle = self.pool.availableIdleWorkers();
             if (idle == 0) return;
             self.pool.shareMany(self, @min(idle, self.pool.options.share_batch));
         }
 
         /// Internal background-job entry; pool mutex must be unlocked.
         pub fn executeJob(self: *Self, job: *Job) void {
+            if (self.pacing_enabled and self.pool.availableIdleWorkers() != 0) {
+                self.heartbeat.store(heartbeat_pacing, .monotonic);
+            }
             var task = self.beginFlat();
             job.handler.?(@ptrCast(&task), job);
         }

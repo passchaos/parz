@@ -36,7 +36,7 @@ pub const Handoff = struct {
         // Taking its bit commits it to the new assignment before it parks.
         const warm = self.standby.swap(0, .release);
         const cold = workerMask(count) & ~warm;
-        self.available.store(cold, .release);
+        self.available.store(cold, .seq_cst);
         return @popCount(cold);
     }
 

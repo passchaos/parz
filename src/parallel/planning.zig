@@ -28,12 +28,14 @@ pub const ChunkCursor = struct {
     }
 };
 
-/// Amortize cursor updates on plans with many chunks. Target eight claims per
-/// lane, and batch widely shared cursors even on wider teams.
+/// Upper bound on adaptive contiguous chunk claims for dense dynamic plans.
+/// Lanes start at 1 and double only while chunks remain sub-microsecond, so
+/// skewed workloads keep single-chunk granularity while tiny scans amortize
+/// cursor updates and avoid false sharing on result slots.
 pub inline fn dynamicClaimBatch(chunks: usize, lanes: usize) usize {
-    const per_lane = @min(@as(usize, 16), chunks / lanes / 8);
-    const by_count = @min(@as(usize, 8), chunks / 512);
-    return @max(1, @max(per_lane, by_count));
+    if (chunks < lanes *| 4) return 1;
+    const per_lane = @min(@as(usize, 16), chunks / lanes / 2);
+    return @max(1, per_lane);
 }
 
 pub const Plan = struct {
