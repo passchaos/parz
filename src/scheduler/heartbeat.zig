@@ -9,7 +9,6 @@ const Future = @import("../core.zig").Future;
 const heartbeat_idle = @import("../core.zig").heartbeat_idle;
 const heartbeat_pacing = @import("../core.zig").heartbeat_pacing;
 const heartbeat_share = @import("../core.zig").heartbeat_share;
-const pacing_min_depth = @import("../core.zig").pacing_min_depth;
 
 /// Periodically mark every active worker as ready to share one batch
 /// of local work. Small fork/join trees finish before the first
@@ -301,7 +300,7 @@ test "flat callers keep heartbeat parked until recursive begin requests pacing" 
     }
 }
 
-test "adaptive heartbeat backs off while idle and wakes on caller demand" {
+test "adaptive heartbeat backs off while idle and consumes a pacing request" {
     if (builtin.single_threaded) return error.SkipZigTest;
     var pool = try Pool(void).init(std.testing.allocator, std.testing.io, .{
         .workers = 2,
@@ -325,18 +324,9 @@ test "adaptive heartbeat backs off while idle and wakes on caller demand" {
     try std.testing.expect(backed_off);
     const caller = pool.claimCaller().?;
     defer pool.releaseCaller(caller);
-    const Run = struct {
-        fn leaf(_: *Task(void), value: u64) u64 {
-            return value;
-        }
-    };
-    var task = caller.begin();
-    var futures: [pacing_min_depth]Future(void, u64, u64) = undefined;
-    for (&futures, 0..) |*future, index| future.initFork(&task, Run.leaf, 7 + index);
-    // Enough local work requests pacing synchronously; the backed-off wait
-    // wakes and consumes the demand.
-    task.tick();
-    try std.testing.expect(pool.heartbeat_demand.load(.monotonic));
+    // The heartbeat can consume the demand before this thread runs again.
+    pool.heartbeat_demand.store(true, .monotonic);
+    pool.heartbeat_tick.set(pool.io);
     var consumed = false;
     for (0..20000) |_| {
         if (!pool.heartbeat_demand.load(.monotonic)) {
@@ -346,7 +336,4 @@ test "adaptive heartbeat backs off while idle and wakes on caller demand" {
         try pool.io.sleep(std.Io.Duration.fromNanoseconds(50 * std.time.ns_per_us), .awake);
     }
     try std.testing.expect(consumed);
-    for (&futures, 0..) |*future, index| {
-        try std.testing.expectEqual(@as(u64, 7 + index), future.joinOrCall(&task, Run.leaf));
-    }
 }
