@@ -178,3 +178,14 @@ Pool creation and any inter-batch idle interval are outside the timer.
 `serial_ns`, `parallel_ns`, and p90 are per complete batch with
 `--scope-rounds`. The [short-batch measurements](../../docs/validation/2026-12-31-scope/)
 include hot and 1 ms idle cases on the three devices.
+
+Pass `--team-startup on_demand --wait adaptive` to time the on-demand
+startup policy. This changes the parz team only. The same input, lane
+budget, partition boundaries, and checksums apply to all engines.
+
+```sh
+python3 bench/compare/run_flat.py /tmp/parz-on-demand --cpus 2,4,6,8,10,12 \
+    --wait adaptive --team-startup on_demand --scope-rounds 1 \
+    --case scan-4k-gap-1 --case scan-64k-gap-1 \
+    --engine team --engine openmp_team --engine rayon_current_thread
+```

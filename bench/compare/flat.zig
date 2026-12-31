@@ -132,6 +132,10 @@ pub fn main(init: std.process.Init) !void {
     const phase = try int(c_uint, &it);
     const schedule = std.meta.stringToEnum(parz.ParallelSchedule, try arg(&it)) orelse return error.UnknownSchedule;
     const scope_rounds = if (it.next()) |value| try std.fmt.parseInt(usize, value, 10) else 0;
+    const startup = if (it.next()) |value|
+        std.meta.stringToEnum(parz.TeamStartupPolicy, value) orelse return error.UnknownStartupPolicy
+    else
+        .eager;
     const chunks = lanes *| chunks_per_lane;
     if (lanes == 0 or lanes > 64 or kind > 2 or repetitions == 0 or chunks == 0 or chunks > count or scope_rounds > 8)
         return error.InvalidCase;
@@ -154,7 +158,7 @@ pub fn main(init: std.process.Init) !void {
             .caller_cpu = caller_cpu,
         },
         .options = .{ .serial_threshold = 0, .max_chunks = chunks, .chunks_per_worker = chunks_per_lane, .schedule = schedule },
-        .team_options = .{ .wait_policy = policy, .startup_timeout_ns = 200 * std.time.ns_per_ms },
+        .team_options = .{ .wait_policy = policy, .startup = startup, .startup_timeout_ns = 200 * std.time.ns_per_ms },
         .scope_rounds = scope_rounds,
         .checksum = flat_kernel(kind, data.ptr, 0, count),
     };

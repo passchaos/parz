@@ -76,7 +76,8 @@ def build(output, native_binary, rayon_binary, use_rayon):
     return native_binary, rayon_binary
 
 
-def process(binary, output, cpus, lanes, policy, name, engine, trial, qos_clamp=None, scope_rounds=0):
+def process(binary, output, cpus, lanes, policy, name, engine, trial, qos_clamp=None, scope_rounds=0,
+            team_startup="eager"):
     kind, count, repetitions, idle_ms, chunks, schedule = CASES[name]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("OMP_", "KMP_", "GOMP_"))}
     if engine.startswith("openmp"):
@@ -98,8 +99,10 @@ def process(binary, output, cpus, lanes, policy, name, engine, trial, qos_clamp=
     cmd = [*prefix, str(binary), engine, policy, *map(str, (
         kind, count, lanes, cpus[-1] if cpus else -1, repetitions, idle_ms, chunks, trial, schedule,
     ))]
-    if scope_rounds:
+    if scope_rounds or (engine == "team" and team_startup != "eager"):
         cmd.append(str(scope_rounds))
+    if engine == "team" and team_startup != "eager":
+        cmd.append(team_startup)
     result = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=120)
     log = output / f"{name}-{engine}-{trial}.log"
     log.write_text(result.stdout + result.stderr)
@@ -131,6 +134,8 @@ def main():
     parser.add_argument("--scope-rounds", type=int, choices=(1, 2, 4, 8),
                         help="include scope entry and exit around this many rounds per timed batch")
     parser.add_argument("--wait", default="active", choices=("active", "passive", "adaptive"))
+    parser.add_argument("--team-startup", default="eager", choices=("eager", "on_demand"),
+                        help="choose when an adaptive parz scope admits its background workers")
     parser.add_argument("--case", action="append", choices=CASES)
     parser.add_argument("--engine", action="append", choices=ENGINES + RAYON_ENGINES)
     args = parser.parse_args()
@@ -146,6 +151,8 @@ def main():
     engines = list(dict.fromkeys(args.engine or ENGINES))
     if len(engines) < 2:
         parser.error("select at least two engines for a comparison")
+    if args.team_startup == "on_demand" and ("team" not in engines or args.wait != "adaptive"):
+        parser.error("--team-startup on_demand requires --engine team and --wait adaptive")
     use_rayon = any(engine in RAYON_ENGINES for engine in engines)
     binary = args.binary.resolve() if args.binary else None
     rayon_binary = args.rayon_binary.resolve() if args.rayon_binary else None
@@ -170,6 +177,8 @@ def main():
         report["rayon_wait"] = "runtime default"
     if args.scope_rounds:
         report["scope_rounds"] = args.scope_rounds
+    if "team" in engines:
+        report["team_startup"] = args.team_startup
     for case in args.case or CASES:
         runs = {engine: [] for engine in engines}
         for trial in range(args.rounds):
@@ -178,7 +187,7 @@ def main():
                 selected = rayon_binary if engine in RAYON_ENGINES else binary
                 runs[engine].append(process(
                     selected, output, cpus, args.lanes, args.wait, case, engine, trial,
-                    args.qos_clamp, args.scope_rounds,
+                    args.qos_clamp, args.scope_rounds, args.team_startup,
                 ))
         checksums = {row["checksum"] for group in runs.values() for row in group}
         if len(checksums) != 1:

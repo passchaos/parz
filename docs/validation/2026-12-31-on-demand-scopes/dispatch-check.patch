@@ -1,0 +1,104 @@
+--- a/src/parallel/team.zig
++++ b/src/parallel/team.zig
+@@ -242,49 +242,30 @@
+         }
+ 
+         fn publish(self: *Self, token: u32, wake_limit: usize, adaptive_width: usize) bool {
++            const word = &self.publication.token;
+             if (self.wait_policy == .adaptive) {
+-                if (adaptive_width != 0) {
+-                    if (self.on_demand) |startup|
+-                        return self.publishOnDemand(token, adaptive_width, startup);
++                var old = word.load(.monotonic);
++                while (true) {
++                    const parked = old & parked_bit != 0;
++                    const use_tickets = parked and adaptive_width != 0;
++                    const next = if (use_tickets)
++                        (token & generation_mask) | ticket_bit | @as(u32, @intCast(adaptive_width))
++                    else
++                        token;
++                    // Marking the wait and publishing the command use the
++                    // same word. Either the publisher wakes that worker or
++                    // the worker sees the new generation before it sleeps.
++                    old = word.cmpxchgWeak(old, next, .release, .monotonic) orelse {
++                        if (parked) self.caller.pool.io.futexWake(u32, &word.raw, @intCast(self.background_lanes));
++                        return use_tickets;
++                    };
+                 }
+-                return self.publishAdaptive(token, adaptive_width, false);
+             }
+-            const word = &self.publication.token;
+             word.store(token, .release);
+             if (self.wait_policy == .passive) {
+                 self.caller.pool.io.futexWake(u32, &word.raw, @intCast(wake_limit));
+             }
+             return false;
+-        }
+-
+-        noinline fn publishOnDemand(self: *Self, token: u32, width: usize, startup: *OnDemand) bool {
+-            const starting = startup.needsTickets(&self.ready);
+-            const assist = self.publishAdaptive(token, width, starting);
+-            if (startup.phase == .first_round) {
+-                startup.phase = .admitting;
+-                self.caller.pool.wakeFirstTeamWorker();
+-            }
+-            return assist;
+-        }
+-
+-        inline fn publishAdaptive(self: *Self, token: u32, width: usize, starting: bool) bool {
+-            const word = &self.publication.token;
+-            var old = word.load(.monotonic);
+-            while (true) {
+-                const parked = old & parked_bit != 0;
+-                const use_tickets = (parked or starting) and width != 0;
+-                const next = if (use_tickets)
+-                    (token & generation_mask) | ticket_bit | @as(u32, @intCast(width))
+-                else
+-                    token;
+-                // Marking the wait and publishing the command use the
+-                // same word. Either the publisher wakes that worker or
+-                // the worker sees the new generation before it sleeps.
+-                old = word.cmpxchgWeak(old, next, .release, .monotonic) orelse {
+-                    if (parked) self.caller.pool.io.futexWake(u32, &word.raw, @intCast(self.background_lanes));
+-                    return use_tickets;
+-                };
+-            }
+         }
+ 
+         fn awaitCompletion(self: *Self, generation: u32, background: usize, passive: bool) void {
+@@ -379,16 +360,33 @@
+         /// Internal flat dispatch protocol. Call from the team's owner.
+         pub fn dispatch(self: *Self, task: *Task, context: *anyopaque, lanes: usize, comptime run: Run) void {
+             std.debug.assert(!self.running and lanes > 1 and lanes <= self.laneCount());
++            if (self.on_demand) |startup| return self.dispatchOnDemand(task, context, lanes, run, startup);
++            self.dispatchRound(task, context, lanes, run, null);
++        }
++
++        noinline fn dispatchOnDemand(self: *Self, task: *Task, context: *anyopaque, lanes: usize, comptime run: Run, startup: *OnDemand) void {
++            self.dispatchRound(task, context, lanes, run, startup);
++        }
++
++        inline fn dispatchRound(self: *Self, task: *Task, context: *anyopaque, lanes: usize, comptime run: Run, startup: anytype) void {
++            const on_demand = @TypeOf(startup) == *OnDemand;
+             self.running = true;
+             defer self.running = false;
+             const generation = self.nextGeneration();
+             const background = lanes - 1;
+-            const tag: u32 = if (background == self.background_lanes) 0 else if (self.wait_policy == .passive and background == 1)
++            const starting = if (on_demand) startup.needsTickets(&self.ready) else false;
++            const tag: u32 = if (starting)
++                ticket_bit | @as(u32, @intCast(background))
++            else if (background == self.background_lanes) 0 else if (self.wait_policy == .passive and background == 1)
+                 ticket_bit | 1
+             else
+                 @intCast(background);
+             self.publication.command = .{ .run = run, .context = context };
+-            const assist = self.publish(generation | tag, if (tag == ticket_bit | 1) 1 else self.background_lanes, background);
++            const assist = self.publish(generation | tag, if (tag == ticket_bit | 1) 1 else self.background_lanes, background) or starting;
++            if (on_demand and startup.phase == .first_round) {
++                startup.phase = .admitting;
++                self.caller.pool.wakeFirstTeamWorker();
++            }
+             run(task, context, background);
+             if (assist) {
+                 // A worker delayed by wake-up or descheduling hasn't claimed

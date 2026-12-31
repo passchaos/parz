@@ -1,0 +1,92 @@
+--- a/src/parallel/team.zig
++++ b/src/parallel/team.zig
+@@ -74,6 +74,7 @@
+         caller: *Worker,
+         wait_policy: WaitPolicy,
+         expected: usize = 0,
++        starting: bool = false,
+         joined: std.atomic.Value(usize) = .init(0),
+         ready: std.Io.Event = .unset,
+         admitted_mask: usize = undefined,
+@@ -113,6 +114,12 @@
+             _ = waitForRound(&self.publication.token, 0, io, .active);
+             const lower_workers = (@as(usize, 1) << @intCast(task.worker.index)) - 1;
+             self.runRounds(task, @popCount(self.admitted_mask & lower_workers), io, .active);
++        }
++
++        fn overlapWorker(raw_task: *anyopaque, raw_team: *anyopaque) void {
++            const task: *Task = @ptrCast(@alignCast(raw_task));
++            const self: *Self = @ptrCast(@alignCast(raw_team));
++            self.runRounds(task, task.worker.index, task.worker.pool.io, .adaptive);
+         }
+ 
+         fn workerLoop(task: *Task, self: *Self) void {
+@@ -279,12 +286,15 @@
+             defer self.running = false;
+             const generation = self.nextGeneration();
+             const background = lanes - 1;
+-            const tag: u32 = if (background == self.background_lanes) 0 else if (self.wait_policy == .passive and background == 1)
++            if (self.starting and self.ready.isSet()) self.starting = false;
++            const tag: u32 = if (self.starting)
++                ticket_bit | @as(u32, @intCast(background))
++            else if (background == self.background_lanes) 0 else if (self.wait_policy == .passive and background == 1)
+                 ticket_bit | 1
+             else
+                 @intCast(background);
+             self.publication.command = .{ .run = run, .context = context };
+-            const assist = self.publish(generation | tag, if (tag == ticket_bit | 1) 1 else self.background_lanes, background);
++            const assist = self.publish(generation | tag, if (tag == ticket_bit | 1) 1 else self.background_lanes, background) or self.starting;
+             run(task, context, background);
+             if (assist) {
+                 // A worker delayed by wake-up or descheduling hasn't claimed
+@@ -350,16 +360,27 @@
+     var team = T{ .caller = caller, .wait_policy = options.wait_policy };
+     if (requested == 0) return body(&team, shared);
+ 
+-    if (options.wait_policy == .active and options.startup_timeout_ns != 0) {
++    if (options.wait_policy != .passive and options.startup_timeout_ns != 0) {
++        const overlap = options.wait_policy == .adaptive;
+         const work = T.PoolType.TeamWork{
+             .context = @ptrCast(&team),
+-            .run = T.directWorker,
++            .run = if (overlap) T.overlapWorker else T.directWorker,
+             .ready = &team.ready,
+-            .warm_spins = scope_spins * 4,
++            .warm_spins = if (overlap) 0 else scope_spins * 4,
+         };
+         if (pool.kickstartTeam(caller, requested, &work)) |cold| {
+             team.expected = requested;
+             for (team.completions[0 .. requested + 1]) |*slot| slot.epoch = .init(0);
++            if (overlap) {
++                team.background_lanes = requested;
++                team.starting = cold != 0;
++                defer {
++                    if (team.starting) _ = pool.sealTeam(requested);
++                    _ = team.publish(stop_generation | ticket_bit, requested, 0);
++                    pool.joinTeamHandoff(scope_spins);
++                }
++                return body(&team, shared);
++            }
+             if (cold != 0) waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns, options.wait_policy);
+             team.admitted_mask = pool.sealTeam(requested);
+             team.background_lanes = @popCount(team.admitted_mask);
+--- a/src/scheduler/pool.zig
++++ b/src/scheduler/pool.zig
+@@ -714,11 +714,14 @@
+                     const warm_spins = work.warm_spins;
+                     var task = w.beginFlat();
+                     work.run(@ptrCast(&task), work.context);
+-                    const observed_epoch = self.ready_epoch.load(.monotonic);
+-                    self.team_handoff.enterStandby(bit);
++                    const observed_epoch = if (warm_spins != 0) self.ready_epoch.load(.monotonic) else 0;
++                    if (warm_spins != 0) self.team_handoff.enterStandby(bit);
+                     // No scope-owned data is used after completion.
+                     self.team_handoff.complete(self.io, 1);
+-                    warm_assignment = self.team_handoff.waitStandby(bit, &self.ready_epoch, observed_epoch, warm_spins);
++                    warm_assignment = if (warm_spins != 0)
++                        self.team_handoff.waitStandby(bit, &self.ready_epoch, observed_epoch, warm_spins)
++                    else
++                        null;
+                     continue;
+                 }
+ 

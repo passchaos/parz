@@ -28,6 +28,7 @@ const team = @import("parallel/team.zig");
 pub const Team = team.Team;
 pub const TeamOptions = team.Options;
 pub const TeamWaitPolicy = team.WaitPolicy;
+pub const TeamStartupPolicy = team.StartupPolicy;
 pub const withTeam = team.withTeam;
 
 pub const Chunk = parallel.Chunk;

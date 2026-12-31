@@ -157,15 +157,15 @@ try parz.withTeam(caller, .{}, values, Passes.run);
 
 `TeamOptions.max_workers` counts the caller and defaults to the pool budget
 up to 64 total lanes. The scheduler caps the startup jobs to available worker
-and execution-state capacity after accounting for jobs already queued. The
-caller waits for those startup jobs for up to `startup_timeout_ns` (2 ms by
-default). A timeout of zero seals admission immediately after publication.
-`team.laneCount()` reports the admitted width, including the leader. Busy
-pools, zero-worker targets, and callers with outstanding queued work can
-yield a one-lane team. The body still runs, and all startup jobs finish
-before the scope returns, including on an error. Use the pool for one-off
-calls and callers that need to share background capacity throughout an
-operation.
+and execution-state capacity after accounting for jobs already queued.
+With eager startup, the caller waits for those jobs for up to
+`startup_timeout_ns` (2 ms by default). A timeout of zero seals admission
+immediately after publication. `team.laneCount()` reports the admitted
+width, including the leader. Busy pools, zero-worker targets, and callers
+with outstanding queued work can yield a one-lane team. The body still runs,
+and all startup jobs finish before the scope returns, including on an error.
+Use the pool for one-off calls and callers that need to share background
+capacity throughout an operation.
 
 `TeamOptions.wait_policy` defaults to `.passive`, which parks idle team workers.
 `.active` polls between rounds and is intended for short bursts with dedicated
@@ -179,6 +179,16 @@ background team when all lanes are available. Workers leaving a direct
 scope briefly make themselves available for the next team. A new scope
 reserves those workers in one operation and waits for parked workers to
 claim their assignments, up to `startup_timeout_ns`.
+
+An adaptive scope with `.startup = .on_demand` can reserve the whole idle
+pool and enter its body with the granted logical width. The first parallel
+round wakes one parked worker. That worker can wake the remaining workers
+when more than one slot still needs execution. The caller runs any
+unclaimed slots with its own context, and `laneCount()` includes those
+logical lanes. If the pool cannot grant a whole team, eager admission
+applies the requested startup timeout. The policy targets short scopes
+where waiting for every worker would dominate the work.
+
 Flat-call options control the per-round lane budget, serial fallback,
 cancellation, and partitioning. A passive two-lane round can use any admitted
 background worker. The static schedule fixes the partition and result order.

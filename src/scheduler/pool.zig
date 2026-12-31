@@ -477,8 +477,7 @@ pub fn Pool(comptime Ctx: type) type {
             if (limit == 0) return;
             // Idle workers register under this mutex before releasing it to
             // wait. Advance the epoch even if every worker is still polling.
-            const epoch = self.ready_epoch.load(.monotonic);
-            self.ready_epoch.store(epoch +% 1, .release);
+            self.advanceReadyEpoch();
             const idle = self.idle_workers.load(.monotonic);
             if (idle == 0) return;
             if (builtin.os.tag == .linux or limit == 1 or limit >= idle) {
@@ -488,6 +487,11 @@ pub fn Pool(comptime Ctx: type) type {
                 // broadcast. Keep partial publications targeted there.
                 for (0..limit) |_| self.io.futexWake(u32, &self.ready_epoch.raw, 1);
             }
+        }
+
+        inline fn advanceReadyEpoch(self: *Self) void {
+            const epoch = self.ready_epoch.load(.monotonic);
+            self.ready_epoch.store(epoch +% 1, .release);
         }
 
         /// Reclaim a job that is still queued in the owner's shared list.
@@ -633,7 +637,7 @@ pub fn Pool(comptime Ctx: type) type {
 
         /// Reserve the entire idle pool and return the number of lanes that
         /// still need to claim an assignment. Existing queued work has priority.
-        pub fn kickstartTeam(self: *Self, owner: *Worker(Ctx), count: usize, work: *const TeamWork) ?usize {
+        pub fn kickstartTeam(self: *Self, owner: *Worker(Ctx), count: usize, work: *const TeamWork, comptime defer_wake: bool) ?usize {
             if (count != self.spawned_background or count < 2 or count > team_handoff_mod.max_workers) return null;
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -650,8 +654,24 @@ pub fn Pool(comptime Ctx: type) type {
             self.unlockExecuteFree();
             self.team_reserved = true;
             const cold = self.team_handoff.publish(work, count);
-            self.wakeWorkersLocked(cold);
+            if (defer_wake) {
+                // A worker between registering and waiting has to see that
+                // work is available even if the first wake precedes its wait.
+                if (cold != 0) self.advanceReadyEpoch();
+            } else {
+                self.wakeWorkersLocked(cold);
+            }
             return cold;
+        }
+
+        /// The deferred assignment has already advanced the readiness epoch.
+        pub fn wakeFirstTeamWorker(self: *Self) void {
+            if (self.idle_workers.load(.monotonic) != 0)
+                self.io.futexWake(u32, &self.ready_epoch.raw, 1);
+        }
+
+        pub fn wakePendingTeamWorkers(self: *Self) void {
+            self.io.futexWake(u32, &self.ready_epoch.raw, self.team_handoff.pendingCount());
         }
 
         pub fn sealTeam(self: *Self, count: usize) usize {

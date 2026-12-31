@@ -37,13 +37,46 @@ pub const WaitPolicy = enum {
     adaptive,
 };
 
+pub const StartupPolicy = enum {
+    /// Admit workers up to the startup deadline before calling the body.
+    eager,
+    /// Start work as soon as an adaptive scope reserves the whole idle team.
+    /// The caller handles unclaimed slots while the workers wake.
+    on_demand,
+};
+
 pub const Options = struct {
     /// Includes the caller. Zero uses the pool budget up to 64 lanes.
     max_workers: usize = 0,
     wait_policy: WaitPolicy = .passive,
-    /// Wait up to this duration for the startup jobs offered to the pool.
+    startup: StartupPolicy = .eager,
+    /// Eager admission waits up to this duration for offered startup jobs.
     /// Zero takes the ready lanes immediately after publication.
     startup_timeout_ns: u64 = 2 * std.time.ns_per_ms,
+};
+
+/// Only the scope owner changes the phase. Workers may take the relay once
+/// they acquire a published round with more than one unclaimed slot.
+const OnDemand = struct {
+    phase: union(enum) {
+        first_round,
+        admitting,
+        full,
+        sealed: usize,
+    },
+    relay: std.atomic.Value(bool),
+
+    fn needsTickets(self: *OnDemand, ready: *const std.Io.Event) bool {
+        switch (self.phase) {
+            .full => return false,
+            .sealed => return true,
+            .first_round, .admitting => {
+                if (!ready.isSet()) return true;
+                self.phase = .full;
+                return false;
+            },
+        }
+    }
 };
 
 pub fn Team(comptime Ctx: type) type {
@@ -77,6 +110,7 @@ pub fn Team(comptime Ctx: type) type {
         joined: std.atomic.Value(usize) = .init(0),
         ready: std.Io.Event = .unset,
         admitted_mask: usize = undefined,
+        on_demand: ?*OnDemand = null,
         background_lanes: usize = 0,
         publication: Publication = .{},
         generation: u32 = 0,
@@ -112,7 +146,13 @@ pub fn Team(comptime Ctx: type) type {
             // if some assignments were withdrawn.
             _ = waitForRound(&self.publication.token, 0, io, .active);
             const lower_workers = (@as(usize, 1) << @intCast(task.worker.index)) - 1;
-            self.runRounds(task, @popCount(self.admitted_mask & lower_workers), io, .active);
+            self.runRounds(task, @popCount(self.admitted_mask & lower_workers), io, .active, false);
+        }
+
+        fn onDemandWorker(raw_task: *anyopaque, raw_team: *anyopaque) void {
+            const task: *Task = @ptrCast(@alignCast(raw_task));
+            const self: *Self = @ptrCast(@alignCast(raw_team));
+            self.runRounds(task, task.worker.index, task.worker.pool.io, .adaptive, true);
         }
 
         fn workerLoop(task: *Task, self: *Self) void {
@@ -120,11 +160,11 @@ pub fn Team(comptime Ctx: type) type {
             const io = self.caller.pool.io;
             if (index + 1 == self.expected) self.ready.set(io);
             switch (self.wait_policy) {
-                inline else => |policy| self.runRounds(task, index, io, policy),
+                inline else => |policy| self.runRounds(task, index, io, policy, false),
             }
         }
 
-        fn runRounds(self: *Self, task: *Task, index: usize, io: std.Io, comptime policy: WaitPolicy) void {
+        fn runRounds(self: *Self, task: *Task, index: usize, io: std.Io, comptime policy: WaitPolicy, comptime relay: bool) void {
             const word = &self.publication.token;
             var seen: u32 = 0;
             while (true) {
@@ -145,6 +185,11 @@ pub fn Team(comptime Ctx: type) type {
                         // whichever worker reaches it first.
                         if (word.cmpxchgWeak(token, token - 1, .acquire, .monotonic) != null) continue;
                         lane = (tag & width_mask) - 1;
+                        if (relay and lane != 0) {
+                            const armed = &self.on_demand.?.relay;
+                            if (armed.load(.monotonic) and armed.swap(false, .monotonic))
+                                task.worker.pool.wakePendingTeamWorkers();
+                        }
                     } else if (tag == ticket_bit or index >= tag) {
                         seen = generation;
                         continue;
@@ -197,25 +242,14 @@ pub fn Team(comptime Ctx: type) type {
         }
 
         fn publish(self: *Self, token: u32, wake_limit: usize, adaptive_width: usize) bool {
-            const word = &self.publication.token;
             if (self.wait_policy == .adaptive) {
-                var old = word.load(.monotonic);
-                while (true) {
-                    const parked = old & parked_bit != 0;
-                    const use_tickets = parked and adaptive_width != 0;
-                    const next = if (use_tickets)
-                        (token & generation_mask) | ticket_bit | @as(u32, @intCast(adaptive_width))
-                    else
-                        token;
-                    // Marking the wait and publishing the command use the
-                    // same word. Either the publisher wakes that worker or
-                    // the worker sees the new generation before it sleeps.
-                    old = word.cmpxchgWeak(old, next, .release, .monotonic) orelse {
-                        if (parked) self.caller.pool.io.futexWake(u32, &word.raw, @intCast(self.background_lanes));
-                        return use_tickets;
-                    };
+                if (adaptive_width != 0) {
+                    if (self.on_demand) |startup|
+                        return self.publishOnDemand(token, adaptive_width, startup);
                 }
+                return self.publishAdaptive(token, adaptive_width, false);
             }
+            const word = &self.publication.token;
             word.store(token, .release);
             if (self.wait_policy == .passive) {
                 self.caller.pool.io.futexWake(u32, &word.raw, @intCast(wake_limit));
@@ -223,15 +257,48 @@ pub fn Team(comptime Ctx: type) type {
             return false;
         }
 
+        noinline fn publishOnDemand(self: *Self, token: u32, width: usize, startup: *OnDemand) bool {
+            const starting = startup.needsTickets(&self.ready);
+            const assist = self.publishAdaptive(token, width, starting);
+            if (startup.phase == .first_round) {
+                startup.phase = .admitting;
+                self.caller.pool.wakeFirstTeamWorker();
+            }
+            return assist;
+        }
+
+        inline fn publishAdaptive(self: *Self, token: u32, width: usize, starting: bool) bool {
+            const word = &self.publication.token;
+            var old = word.load(.monotonic);
+            while (true) {
+                const parked = old & parked_bit != 0;
+                const use_tickets = (parked or starting) and width != 0;
+                const next = if (use_tickets)
+                    (token & generation_mask) | ticket_bit | @as(u32, @intCast(width))
+                else
+                    token;
+                // Marking the wait and publishing the command use the
+                // same word. Either the publisher wakes that worker or
+                // the worker sees the new generation before it sleeps.
+                old = word.cmpxchgWeak(old, next, .release, .monotonic) orelse {
+                    if (parked) self.caller.pool.io.futexWake(u32, &word.raw, @intCast(self.background_lanes));
+                    return use_tickets;
+                };
+            }
+        }
+
         fn awaitCompletion(self: *Self, generation: u32, background: usize, passive: bool) void {
             const io = self.caller.pool.io;
             for (self.completions[0..background]) |*slot| {
-                const completion = &slot.epoch;
-                var old = completion.load(.acquire);
-                while (old != generation) {
-                    if (passive) io.futexWaitUncancelable(u32, &completion.raw, old) else std.atomic.spinLoopHint();
-                    old = completion.load(.acquire);
-                }
+                awaitEpoch(&slot.epoch, generation, io, passive);
+            }
+        }
+
+        inline fn awaitEpoch(completion: *const std.atomic.Value(u32), generation: u32, io: std.Io, passive: bool) void {
+            var old = completion.load(.acquire);
+            while (old != generation) {
+                if (passive) io.futexWaitUncancelable(u32, &completion.raw, old) else std.atomic.spinLoopHint();
+                old = completion.load(.acquire);
             }
         }
 
@@ -255,21 +322,58 @@ pub fn Team(comptime Ctx: type) type {
             }
         }
 
-        fn nextGeneration(self: *Self) u32 {
-            var next = self.generation + generation_step;
-            if (next == first_fence) {
-                // Skipped workers may remember an old normal generation.
-                // Every worker must see a distinct fence before generations
-                // can repeat. Fences alternate because inactive slots may
-                // still contain the previous fence's acknowledgment.
-                const fence = self.next_fence;
-                _ = self.publish(fence | ticket_bit, self.background_lanes, 0);
-                self.awaitCompletion(fence, self.background_lanes, self.wait_policy == .passive);
-                self.next_fence = if (fence == first_fence) second_fence else first_fence;
-                next = generation_step;
+        /// Return the physical lanes that can acknowledge a fence, or null
+        /// when every logical lane already has a worker.
+        fn sealOnDemand(self: *Self, startup: *OnDemand) ?usize {
+            switch (startup.phase) {
+                .full => return null,
+                .sealed => |mask| return mask,
+                .first_round, .admitting => {
+                    const mask = self.caller.pool.sealTeam(self.background_lanes);
+                    startup.relay.store(false, .monotonic);
+                    if (@popCount(mask) == self.background_lanes) {
+                        startup.phase = .full;
+                        return null;
+                    }
+                    startup.phase = .{ .sealed = mask };
+                    return mask;
+                },
             }
+        }
+
+        fn nextGeneration(self: *Self) u32 {
+            const next = self.generation + generation_step;
+            if (next == first_fence) return self.wrapGenerations();
             self.generation = next;
             return next;
+        }
+
+        noinline fn wrapGenerations(self: *Self) u32 {
+            // Skipped workers may remember an old normal generation.
+            // Every worker must see a distinct fence before generations
+            // can repeat. Fences alternate because inactive slots may
+            // still contain the previous fence's acknowledgment.
+            const fence = self.next_fence;
+            const admitted = if (self.on_demand) |startup| self.sealOnDemand(startup) else null;
+            _ = self.publish(fence | ticket_bit, self.background_lanes, 0);
+            if (admitted) |mask| {
+                const io = self.caller.pool.io;
+                for (self.completions[0..self.background_lanes], 0..) |*slot, lane| {
+                    const bit = @as(usize, 1) << @intCast(lane);
+                    if (mask & bit != 0) {
+                        awaitEpoch(&slot.epoch, fence, io, false);
+                    } else {
+                        // Tickets can reuse this logical slot as soon as
+                        // the generation wraps.
+                        slot.epoch.store(fence, .monotonic);
+                    }
+                }
+            } else {
+                self.awaitCompletion(fence, self.background_lanes, self.wait_policy == .passive);
+            }
+            self.next_fence = if (fence == first_fence) second_fence else first_fence;
+            self.generation = generation_step;
+            return generation_step;
         }
 
         /// Internal flat dispatch protocol. Call from the team's owner.
@@ -347,6 +451,9 @@ pub fn withTeam(
         @min(budget - 1, pool.spawned_background, pool.execute_states.len)
     else
         0;
+    if (options.wait_policy == .adaptive and options.startup == .on_demand and requested != 0) {
+        if (tryWithOnDemand(caller, requested, shared, body)) |called| return called.result;
+    }
     var team = T{ .caller = caller, .wait_policy = options.wait_policy };
     if (requested == 0) return body(&team, shared);
 
@@ -357,7 +464,7 @@ pub fn withTeam(
             .ready = &team.ready,
             .warm_spins = scope_spins * 4,
         };
-        if (pool.kickstartTeam(caller, requested, &work)) |cold| {
+        if (pool.kickstartTeam(caller, requested, &work, false)) |cold| {
             team.expected = requested;
             for (team.completions[0 .. requested + 1]) |*slot| slot.epoch = .init(0);
             if (cold != 0) waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns, options.wait_policy);
@@ -418,6 +525,38 @@ pub fn withTeam(
     return body(&team, shared);
 }
 
+noinline fn tryWithOnDemand(
+    caller: anytype,
+    requested: usize,
+    shared: anytype,
+    comptime body: anytype,
+) ?struct { result: @typeInfo(@TypeOf(body)).@"fn".return_type.? } {
+    const pool = caller.pool;
+    const T = Team(@TypeOf(pool.*).Context);
+    var team = T{ .caller = caller, .wait_policy = .adaptive };
+    const work = T.PoolType.TeamWork{
+        .context = @ptrCast(&team),
+        .run = T.onDemandWorker,
+        .ready = &team.ready,
+        .warm_spins = 0,
+    };
+    const cold = pool.kickstartTeam(caller, requested, &work, true) orelse return null;
+    var startup = OnDemand{
+        .phase = if (cold == 0) .full else .first_round,
+        .relay = .init(cold != 0),
+    };
+    team.on_demand = &startup;
+    team.expected = requested;
+    team.background_lanes = requested;
+    for (team.completions[0 .. requested + 1]) |*slot| slot.epoch = .init(0);
+    defer {
+        _ = team.sealOnDemand(&startup);
+        _ = team.publish(stop_generation | ticket_bit, requested, 0);
+        pool.joinTeamHandoff(scope_spins);
+    }
+    return .{ .result = body(&team, shared) };
+}
+
 test "scoped teams preserve results and errors across worker counts" {
     const api = @import("../parallel.zig");
     const Sequence = struct {
@@ -471,6 +610,79 @@ test "scoped teams preserve results and errors across worker counts" {
                 .expected = expected,
             }, Check.run);
         }
+        try withTeam(caller, .{ .wait_policy = .adaptive, .startup = .on_demand }, Check{
+            .lanes = pool.parallelWorkerCount(),
+            .expected = expected,
+        }, Check.run);
+    }
+}
+
+test "on-demand admission closes a scope with no round and drains generation fences" {
+    const api = @import("../parallel.zig");
+    const Check = struct {
+        fn returnNull(_: *Team(void), calls: *usize) ?u8 {
+            calls.* += 1;
+            return null;
+        }
+
+        fn abort(team: *Team(void), _: void) anyerror!void {
+            try std.testing.expect(team.on_demand != null);
+            try std.testing.expectEqual(@as(usize, 4), team.laneCount());
+            return error.Stop;
+        }
+
+        fn map(_: *core.Worker(void), _: void, index: usize) usize {
+            return index;
+        }
+
+        fn add(a: usize, b: usize) usize {
+            return a + b;
+        }
+
+        fn crossFence(team: *Team(void), _: void) anyerror!void {
+            try std.testing.expect(team.on_demand != null);
+            for (0..4) |round| {
+                team.generation = first_fence - generation_step;
+                for (team.completions[0..team.background_lanes]) |*slot|
+                    slot.epoch.store(generation_step, .monotonic);
+                const fence = team.next_fence;
+                const narrow = round % 2 == 0;
+                const value = try api.parallelFoldInfallible(team, usize, {}, 128, .{
+                    .serial_threshold = 0,
+                    .max_workers = if (narrow) 2 else 4,
+                    .chunks_per_worker = 1,
+                    .schedule = .static,
+                }, 0, map, add);
+                try std.testing.expectEqual(@as(usize, 8128), value);
+                try std.testing.expectEqual(generation_step, team.generation);
+                try std.testing.expectEqual(@as(usize, 4), team.laneCount());
+                if (narrow) for (team.completions[1..team.background_lanes]) |*slot| {
+                    try std.testing.expectEqual(fence, slot.epoch.load(.acquire));
+                };
+            }
+        }
+    };
+    var pool = try core.Pool(void).init(std.testing.allocator, std.testing.io, .{
+        .workers = 3,
+        .max_workers = 3,
+        .max_execute_states = 3,
+        .enable_heartbeat = false,
+    });
+    defer pool.deinit();
+    try pool.start();
+    if (pool.parallelWorkerCount() != 4) return error.SkipZigTest;
+    const caller = pool.claimFlatCaller().?;
+    defer pool.releaseCaller(caller);
+    const options = Options{ .wait_policy = .adaptive, .startup = .on_demand };
+
+    var calls: usize = 0;
+    try std.testing.expectEqual(@as(?u8, null), withTeam(caller, options, &calls, Check.returnNull));
+    try std.testing.expectEqual(@as(usize, 1), calls);
+    for (0..3) |_| {
+        try std.testing.expectError(error.Stop, withTeam(caller, options, {}, Check.abort));
+        try std.testing.expect(!pool.team_reserved);
+        try std.testing.expectEqual(@as(usize, 0), pool.team_handoff.remaining());
+        try withTeam(caller, options, {}, Check.crossFence);
     }
 }
 
@@ -912,13 +1124,18 @@ test "direct team holds its reservation against a concurrent caller" {
     const caller = pool.claimFlatCaller().?;
     defer pool.releaseCaller(caller);
 
-    var check = Check{ .pool = &pool };
-    const peer = try std.Thread.spawn(.{}, Check.runPeer, .{&check});
-    const result = withTeam(caller, .{ .wait_policy = .active, .startup_timeout_ns = std.time.ns_per_s }, &check, Check.primary);
-    check.entered.set(pool.io);
-    peer.join();
-    if (check.peer_failure) |err| return err;
-    try std.testing.expectError(error.Stop, result);
+    for ([_]Options{
+        .{ .wait_policy = .active, .startup_timeout_ns = std.time.ns_per_s },
+        .{ .wait_policy = .adaptive, .startup = .on_demand },
+    }) |options| {
+        var check = Check{ .pool = &pool };
+        const peer = try std.Thread.spawn(.{}, Check.runPeer, .{&check});
+        const result = withTeam(caller, options, &check, Check.primary);
+        check.entered.set(pool.io);
+        peer.join();
+        if (check.peer_failure) |err| return err;
+        try std.testing.expectError(error.Stop, result);
+    }
 
     for (0..4) |_| {
         try withTeam(caller, .{ .wait_policy = .active, .startup_timeout_ns = 1 }, {}, Check.checkTimed);

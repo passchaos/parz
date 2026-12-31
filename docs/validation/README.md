@@ -5,6 +5,9 @@ summaries where applicable, and raw logs, patches, or assembly snapshots. The
 reports describe the code state and host at measurement time; re-run the
 benchmarks to verify a claim on another machine.
 
+- The first round after idle, the eager hot path, and same-kernel
+  comparisons with OpenMP and Rayon on three devices.
+  [2026-12-31 on-demand admission for adaptive scopes](2026-12-31-on-demand-scopes/README.md)
 - [2026-12-31 standby workers for active scopes](2026-12-31-team-standby/README.md)
   covers short batches against OpenMP and Rayon, resident rounds, and the
   adaptive handoff latency and idle CPU tradeoff on three devices.
