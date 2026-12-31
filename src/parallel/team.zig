@@ -525,6 +525,7 @@ noinline fn tryWithOnDemand(
 
 test "scoped teams preserve results and errors across worker counts" {
     const api = @import("../parallel.zig");
+    const count = 1025;
     const Sequence = struct {
         hash: u64 = 0,
         factor: u64 = 1,
@@ -547,23 +548,24 @@ test "scoped teams preserve results and errors across worker counts" {
         fn run(team: *Team(void), check: @This()) anyerror!void {
             try std.testing.expectEqual(check.lanes, team.laneCount());
             for ([_]api.Schedule{ .static, .dynamic }) |schedule| {
-                for (0..8) |round| {
+                const granularities = [_]usize{ 1, 4, 23, 137 };
+                for (0..granularities.len * 4) |round| {
                     const options = api.Options{
                         .serial_threshold = 0,
                         .max_workers = if (round % 2 == 0) 2 else 0,
-                        .chunks_per_worker = if (round % 4 < 2) 1 else 4,
+                        .chunks_per_worker = granularities[round / 2 % granularities.len],
                         .schedule = schedule,
                     };
-                    const result = try api.parallelFoldInfallible(team, Sequence, {}, 128, options, .{}, Sequence.map, Sequence.combine);
+                    const result = try api.parallelFoldInfallible(team, Sequence, {}, count, options, .{}, Sequence.map, Sequence.combine);
                     try std.testing.expectEqualDeep(check.expected, result);
-                    try std.testing.expectError(error.FirstChunk, api.parallelForRange(team, {}, 128, options, fail));
+                    try std.testing.expectError(error.FirstChunk, api.parallelForRange(team, {}, count, options, fail));
                 }
             }
         }
     };
 
     var expected = Sequence{};
-    for (0..128) |i| expected = Sequence.combine(expected, .{ .hash = i + 1, .factor = 127 });
+    for (0..count) |i| expected = Sequence.combine(expected, .{ .hash = i + 1, .factor = 127 });
     for (0..5) |workers| {
         var pool = try core.Pool(void).init(std.testing.allocator, std.testing.io, .{ .workers = workers, .max_workers = workers });
         defer pool.deinit();

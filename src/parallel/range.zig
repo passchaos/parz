@@ -257,9 +257,10 @@ test "parallelForRange partitions uneven counts into nonempty ordered ranges" {
 }
 
 test "parallelForRange accepts usize limits and saturates lane planning" {
+    const chunk_cap = 67;
     const Record = struct {
         calls: std.atomic.Value(usize) = .init(0),
-        chunks: [7]Chunk = undefined,
+        chunks: [chunk_cap]Chunk = undefined,
 
         fn run(_: *core.Worker(void), self: *@This(), chunk: Chunk) anyerror!void {
             try std.testing.expect(chunk.start < chunk.end);
@@ -282,18 +283,18 @@ test "parallelForRange accepts usize limits and saturates lane planning" {
         defer pool.deinit();
         try pool.start();
         for ([_]usize{ 1, limit / 3, limit }) |min_chunk| {
-            var previous: ?[7]Chunk = null;
+            var previous: ?[chunk_cap]Chunk = null;
             for (0..5) |_| {
                 var record = Record{};
                 try parallelForRange(&pool, &record, limit, .{
                     .min_chunk = min_chunk,
                     .max_workers = @min(workers + 1, 2),
                     .chunks_per_worker = limit,
-                    .max_chunks = 7,
+                    .max_chunks = chunk_cap,
                     .serial_threshold = 0,
                 }, Record.run);
                 const calls = record.calls.load(.monotonic);
-                try std.testing.expectEqual(@min(limit / min_chunk, 7), calls);
+                try std.testing.expectEqual(@min(limit / min_chunk, chunk_cap), calls);
                 std.mem.sort(Chunk, record.chunks[0..calls], {}, Record.lessThan);
                 var end: usize = 0;
                 for (record.chunks[0..calls]) |chunk| {

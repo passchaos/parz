@@ -250,30 +250,41 @@ fn runDynamicLanes(
     const Runner = @TypeOf(runner);
     const Result = @typeInfo(@TypeOf(results)).pointer.child;
 
+    const Cursor = struct {
+        // A claim invalidates this line on other cores. Keep the partition
+        // metadata and callback input on a separate line.
+        next: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(0),
+    };
     const State = struct {
         runner: Runner,
         results: []Result,
         size: usize,
         extra: usize,
         claim_batch: usize,
-        next: std.atomic.Value(usize) = .init(0),
+        bulk_groups: usize,
+        tail_offset: usize,
+        cursor: Cursor = .{},
 
         fn run(t: *Task, raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            // Keep the common single-chunk claim loop byte-for-byte tight;
-            // batching only starts where cursor contention can matter.
-            if (self.claim_batch == 1) {
+            if (self.bulk_groups == 0) {
                 while (true) {
-                    const index = self.next.fetchAdd(1, .monotonic);
+                    const index = self.cursor.next.fetchAdd(1, .monotonic);
                     if (index >= self.results.len) return;
                     self.execute(t, index);
                 }
             }
+            const claim_count = self.results.len - self.tail_offset;
             while (true) {
-                const first = self.next.fetchAdd(self.claim_batch, .monotonic);
-                if (first >= self.results.len) return;
-                const end = @min(first +| self.claim_batch, self.results.len);
-                for (first..end) |index| self.execute(t, index);
+                const claim = self.cursor.next.fetchAdd(1, .monotonic);
+                if (claim < self.bulk_groups) {
+                    // Spread each batch across the bulk so a run of adjacent
+                    // expensive chunks can be claimed by different lanes.
+                    for (0..self.claim_batch) |stripe| self.execute(t, claim + stripe * self.bulk_groups);
+                } else {
+                    if (claim >= claim_count) return;
+                    self.execute(t, claim + self.tail_offset);
+                }
             }
         }
 
@@ -283,12 +294,18 @@ fn runDynamicLanes(
             self.results[index] = t.call(Result, exec, Input{ .runner = self.runner, .chunk = chunk });
         }
     };
+    const claim_batch = dynamicClaimBatch(results.len, lanes);
+    // Leave at least two single-chunk claims per lane at the end of the bulk
+    // so finishing lanes can take work without reserving another full batch.
+    const bulk_groups = if (claim_batch == 1) 0 else (results.len -| (lanes *| 2)) / claim_batch;
     var state = State{
         .runner = runner,
         .results = results,
         .size = count / results.len,
         .extra = count % results.len,
-        .claim_batch = dynamicClaimBatch(results.len),
+        .claim_batch = claim_batch,
+        .bulk_groups = bulk_groups,
+        .tail_offset = bulk_groups * (claim_batch - 1),
     };
     if (comptime @TypeOf(team) != void) {
         const TeamRun = struct {

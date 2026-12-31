@@ -58,6 +58,9 @@ benchmarks to verify a claim on another machine.
 
 ## Flat loops and folds
 
+- Strided batch claims, skew controls, and six-lane OpenMP/Rayon
+  comparisons on i9-13900K, Jetson AGX Thor, and M5 Pro.
+  [2026-12-31 dynamic chunk claims](2026-12-31-dynamic-claims/README.md)
 - [2026-11-11 flat controls](2026-11-11-flat-controls/README.md): explicit
   cost estimates, borrowed Worker contexts, reusable strict dispatch scratch,
   complete correctness gates and paired E/P-core regression controls.

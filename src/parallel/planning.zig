@@ -28,12 +28,12 @@ pub const ChunkCursor = struct {
     }
 };
 
-/// One atomic claim per chunk makes the dynamic cursor the bottleneck only
-/// when a caller requests many small chunks. Above that point, claim a few
-/// adjacent chunks per cursor update. Small and default chunk plans keep the
-/// exact single-claim loop, so their distribution is unchanged.
-pub inline fn dynamicClaimBatch(chunks: usize) usize {
-    return @max(1, @min(@as(usize, 8), chunks / 512));
+/// Amortize cursor updates on plans with many chunks. Target eight claims per
+/// lane, and batch widely shared cursors even on wider teams.
+pub inline fn dynamicClaimBatch(chunks: usize, lanes: usize) usize {
+    const per_lane = @min(@as(usize, 16), chunks / lanes / 8);
+    const by_count = @min(@as(usize, 8), chunks / 512);
+    return @max(1, @max(per_lane, by_count));
 }
 
 pub const Plan = struct {
