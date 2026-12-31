@@ -227,6 +227,18 @@ pub fn ActiveTeam(comptime Task: type) type {
 
         pub fn wait(self: *Self, width: usize, generation: u32) void {
             for (self.completions[0..width]) |*slot| {
+                if (comptime builtin.cpu.arch == .x86_64) {
+                    // Intel PAUSE stalls ~35-40ns; poll briefly before pausing
+                    // when a worker finishes within a few nanoseconds.
+                    var ready = false;
+                    inline for (0..8) |_| {
+                        if (slot.epoch.load(.acquire) == generation) {
+                            ready = true;
+                            break;
+                        }
+                    }
+                    if (ready) continue;
+                }
                 while (slot.epoch.load(.acquire) != generation) std.atomic.spinLoopHint();
             }
         }

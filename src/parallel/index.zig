@@ -29,6 +29,7 @@ pub fn parallelFor(
         cancel: ?*CancelToken,
 
         fn range(w: *W, self: *@This(), chunk: Chunk) anyerror!void {
+            const shared_val = self.shared.*;
             var i = chunk.start;
             while (i < chunk.end) {
                 try checkCancel(self.cancel);
@@ -36,7 +37,7 @@ pub fn parallelFor(
                 while (i < block_end) : (i += 1) {
                     // Call the comptime callback directly so the per-item call
                     // is inlined instead of going through a function pointer.
-                    try run(w, self.shared.*, i);
+                    try run(w, shared_val, i);
                 }
             }
         }
@@ -80,18 +81,20 @@ pub fn parallelFor2D(
         cancel: ?*CancelToken,
 
         fn range(w: *W, self: *@This(), chunk: Chunk) anyerror!void {
+            const shared_val = self.shared.*;
+            const row_cols = self.cols;
             // Convert the flat chunk offset to row/col once, then advance
             // with increments instead of dividing for every cell.
             var i = chunk.start;
-            var row = i / self.cols;
-            var col = i % self.cols;
+            var row = i / row_cols;
+            var col = i % row_cols;
             while (i < chunk.end) {
                 try checkCancel(self.cancel);
                 const block_end = @min(i +| cancel_block, chunk.end);
                 while (i < block_end) : (i += 1) {
-                    try run(w, self.shared.*, row, col);
+                    try run(w, shared_val, row, col);
                     col += 1;
-                    if (col == self.cols) {
+                    if (col == row_cols) {
                         col = 0;
                         row += 1;
                     }

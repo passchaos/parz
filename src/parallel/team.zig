@@ -16,8 +16,8 @@ const stop_generation: u32 = generation_mask;
 const second_fence: u32 = stop_generation - generation_step;
 const first_fence: u32 = second_fence - generation_step;
 const adaptive_spins: usize = switch (builtin.cpu.arch) {
-    .aarch64, .aarch64_be => 4096,
-    else => 512,
+    .aarch64, .aarch64_be => if (builtin.os.tag == .macos) 8192 else 512,
+    else => 384,
 };
 
 const assist_completion_spins: usize = switch (builtin.cpu.arch) {
@@ -300,11 +300,28 @@ pub fn Team(comptime Ctx: type) type {
 
         /// Internal flat dispatch protocol. Call from the team's owner.
         pub fn dispatch(self: *Self, task: *Task, context: *anyopaque, lanes: usize, comptime run: Run) void {
-            self.dispatchStatic(task, context, lanes, null, run);
+            self.dispatchMode(task, context, lanes, null, false, run);
+        }
+
+        /// Dynamic dispatch passes its shape for cold wake sizing without local cold deferral.
+        pub fn dispatchDynamic(self: *Self, task: *Task, context: *anyopaque, lanes: usize, shape: Shape, comptime run: Run) void {
+            self.dispatchMode(task, context, lanes, shape, false, run);
         }
 
         /// A fixed partition gives the adaptive team a comparable owner span.
         pub fn dispatchStatic(self: *Self, task: *Task, context: *anyopaque, lanes: usize, shape: ?Shape, comptime run: Run) void {
+            self.dispatchMode(task, context, lanes, shape, true, run);
+        }
+
+        fn dispatchMode(
+            self: *Self,
+            task: *Task,
+            context: *anyopaque,
+            lanes: usize,
+            shape: ?Shape,
+            comptime allow_local_cold: bool,
+            comptime run: Run,
+        ) void {
             std.debug.assert(!self.running and lanes > 1 and lanes <= self.laneCount());
             self.running = true;
             defer self.running = false;
@@ -317,28 +334,34 @@ pub fn Team(comptime Ctx: type) type {
             if (self.pooled_adaptive) {
                 const pool = self.caller.pool;
                 var remaining = lanes;
-                const cold = if (builtin.os.tag == .macos and shape != null)
-                    pool.adaptive_team.coldPlan(lanes - 1, shape.?, run, pool.io)
+                const cold = if (comptime (builtin.os.tag == .macos and allow_local_cold))
+                    (if (shape) |s| pool.adaptive_team.coldPlan(lanes - 1, s, run, pool.io) else @TypeOf(pool.adaptive_team).Cold{})
                 else
                     @TypeOf(pool.adaptive_team).Cold{};
                 if (cold.start) |start| {
                     const budget = @TypeOf(pool.adaptive_team).max_local_work_ns;
+                    var check_budget = true;
                     // Publish only the low slots if these spans take longer
                     // than expected. Their result indices stay the same.
                     while (remaining != 0) {
                         remaining -= 1;
                         run(task, context, remaining);
-                        if (remaining > 1) {
-                            const elapsed = start.durationTo(std.Io.Clock.awake.now(pool.io)).nanoseconds;
-                            if (elapsed * @as(i96, @intCast(lanes)) > budget * @as(i96, @intCast(lanes - remaining)))
-                                break;
+                        if (check_budget and remaining > 1) {
+                            const done = lanes - remaining;
+                            if (done == 1 or (done & 3) == 0) {
+                                const elapsed = start.durationTo(std.Io.Clock.awake.now(pool.io)).nanoseconds;
+                                if (elapsed * @as(i96, @intCast(lanes)) > budget * @as(i96, @intCast(done)))
+                                    break;
+                                if (done == 1 and lanes <= 8 and elapsed * @as(i96, @intCast(lanes * 2)) <= budget)
+                                    check_budget = false;
+                            }
                         }
                     }
                     if (remaining != 0) pool.adaptive_team.recordCold(lanes - 1, shape.?, run, true);
                     if (remaining == 0) return;
                 }
                 const width = remaining - 1;
-                const round = pool.adaptive_team.publish(width, self.background_lanes, context, shape, run);
+                const round = pool.adaptive_team.publish(width, self.background_lanes, context, shape, allow_local_cold, run);
                 if (round.wake_count != 0) pool.wakeAdaptiveTeam(round.wake_count);
                 pool.adaptive_team.assist(task, width, round, context, shape, run, pool.io, cold.sample);
                 return;
@@ -422,8 +445,12 @@ pub fn withTeam(
         @min(budget - 1, pool.spawned_background, pool.execute_states.len)
     else
         0;
-    if (options.wait_policy == .adaptive and options.startup == .on_demand and requested != 0) {
-        if (tryWithOnDemand(caller, requested, shared, body)) |called| return called.result;
+    if (options.wait_policy == .adaptive and requested != 0) {
+        if (options.startup == .on_demand) {
+            if (tryWithOnDemand(caller, requested, shared, body)) |called| return called.result;
+        } else if (options.startup_timeout_ns != 0) {
+            if (tryWithEagerAdaptive(caller, options, requested, shared, body)) |called| return called.result;
+        }
     }
     var team = T{ .caller = caller, .wait_policy = options.wait_policy };
     if (requested == 0) return body(&team, shared);
@@ -550,6 +577,22 @@ noinline fn tryWithOnDemand(
     const T = Team(@TypeOf(pool.*).Context);
     if (!pool.openAdaptiveTeam(caller, requested)) return null;
     defer pool.closeAdaptiveTeam();
+    var team = T{ .caller = caller, .wait_policy = .adaptive, .pooled_adaptive = true, .background_lanes = requested };
+    return .{ .result = body(&team, shared) };
+}
+
+noinline fn tryWithEagerAdaptive(
+    caller: anytype,
+    options: Options,
+    requested: usize,
+    shared: anytype,
+    comptime body: anytype,
+) ?struct { result: @typeInfo(@TypeOf(body)).@"fn".return_type.? } {
+    const pool = caller.pool;
+    const T = Team(@TypeOf(pool.*).Context);
+    if (!pool.openAdaptiveTeam(caller, requested)) return null;
+    defer pool.closeAdaptiveTeam();
+    pool.admitAdaptiveTeam(requested, options.startup_timeout_ns, scope_spins);
     var team = T{ .caller = caller, .wait_policy = .adaptive, .pooled_adaptive = true, .background_lanes = requested };
     return .{ .result = body(&team, shared) };
 }
@@ -1200,6 +1243,7 @@ test "direct team holds its reservation against a concurrent caller" {
 
     for ([_]Options{
         .{ .wait_policy = .active, .startup_timeout_ns = std.time.ns_per_s },
+        .{ .wait_policy = .adaptive, .startup = .eager, .startup_timeout_ns = std.time.ns_per_s },
         .{ .wait_policy = .adaptive, .startup = .on_demand },
     }) |options| {
         var check = Check{ .pool = &pool };
@@ -1215,4 +1259,61 @@ test "direct team holds its reservation against a concurrent caller" {
         try withTeam(caller, .{ .wait_policy = .active, .startup_timeout_ns = 1 }, {}, Check.checkTimed);
         try withTeam(caller, .{ .wait_policy = .active, .startup_timeout_ns = std.time.ns_per_s }, {}, Check.checkRestored);
     }
+}
+
+test "eager adaptive scopes admit full team, handle empty and error bodies, and stay deterministic" {
+    const api = @import("../parallel.zig");
+    const Check = struct {
+        fn empty(team: *Team(void), calls: *usize) void {
+            std.debug.assert(team.pooled_adaptive);
+            calls.* += 1;
+        }
+
+        fn abort(team: *Team(void), _: void) anyerror!void {
+            try std.testing.expect(team.pooled_adaptive);
+            try std.testing.expectEqual(@as(usize, 4), team.laneCount());
+            return error.Stop;
+        }
+
+        fn map(_: *core.Worker(void), _: void, chunk: api.Chunk) usize {
+            var sum: usize = 0;
+            for (chunk.start..chunk.end) |i| sum += i + 1;
+            return sum;
+        }
+
+        fn add(a: usize, b: usize) usize {
+            return a + b;
+        }
+
+        fn rounds(team: *Team(void), _: void) anyerror!void {
+            try std.testing.expect(team.pooled_adaptive);
+            try std.testing.expectEqual(@as(usize, 4), team.laneCount());
+            try std.testing.expectEqual(@as(usize, 3), team.caller.pool.adaptive_team.presentCount());
+            for ([_]api.Schedule{ .static, .dynamic }) |schedule| {
+                const value = try api.parallelFoldRangeInfallible(team, usize, {}, 4096, .{
+                    .serial_threshold = 0,
+                    .schedule = schedule,
+                    .chunks_per_worker = 4,
+                }, 0, map, add);
+                try std.testing.expectEqual(@as(usize, 4096 * 4097 / 2), value);
+            }
+        }
+    };
+
+    var pool = try core.Pool(void).init(std.testing.allocator, std.testing.io, .{ .workers = 3, .max_workers = 3 });
+    defer pool.deinit();
+    try pool.start();
+    if (pool.parallelWorkerCount() != 4) return error.SkipZigTest;
+    const caller = pool.claimFlatCaller().?;
+    defer pool.releaseCaller(caller);
+
+    const options = Options{ .wait_policy = .adaptive, .startup = .eager, .startup_timeout_ns = std.time.ns_per_s };
+    var calls: usize = 0;
+    withTeam(caller, options, &calls, Check.empty);
+    try std.testing.expectEqual(@as(usize, 1), calls);
+    try std.testing.expect(!pool.adaptive_team.isOpen());
+    try std.testing.expectError(error.Stop, withTeam(caller, options, {}, Check.abort));
+    try std.testing.expect(!pool.adaptive_team.isOpen());
+    for (0..4) |_| try withTeam(caller, options, {}, Check.rounds);
+    try std.testing.expect(!pool.adaptive_team.isOpen());
 }

@@ -417,13 +417,15 @@ pub fn Pool(comptime Ctx: type) type {
             for (self.caller_storage, 0..) |*w, i| {
                 if (self.caller_busy[i].cmpxchgStrong(false, true, .acq_rel, .monotonic) != null) continue;
                 _ = self.active_callers.fetchAdd(1, .acq_rel);
-                _ = self.caller_epoch.fetchAdd(1, .release);
-                if (wants_heartbeat and self.options.park_idle_heartbeat and self.options.enable_heartbeat and self.spawned_background != 0) {
-                    // Parking demand is the only claim path that needs the mutex.
-                    self.mutex.lockUncancelable(self.io);
-                    self.heartbeat_demand.store(true, .monotonic);
-                    if (self.heartbeat_parked) self.heartbeat_ready.signal(self.io);
-                    self.mutex.unlock(self.io);
+                if (self.options.park_idle_heartbeat and self.options.enable_heartbeat and self.spawned_background != 0) {
+                    _ = self.caller_epoch.fetchAdd(1, .release);
+                    if (wants_heartbeat) {
+                        // Parking demand is the only claim path that needs the mutex.
+                        self.mutex.lockUncancelable(self.io);
+                        self.heartbeat_demand.store(true, .monotonic);
+                        if (self.heartbeat_parked) self.heartbeat_ready.signal(self.io);
+                        self.mutex.unlock(self.io);
+                    }
                 }
                 w.active.store(true, .monotonic);
                 w.pacing_enabled = self.pacing_enabled;
@@ -813,7 +815,7 @@ pub fn Pool(comptime Ctx: type) type {
             if (count != self.spawned_background or count < 2 or count > team_handoff_mod.max_workers) return null;
             if (!self.tryReserveTeam(owner, count)) return null;
             const cold = self.team_handoff.publish(work, count);
-            self.finishTeamOpen();
+            self.finishTeamOpen(count);
             if (cold != 0) self.wakeWorkers(cold, wake_handoff);
             return cold;
         }
@@ -840,8 +842,8 @@ pub fn Pool(comptime Ctx: type) type {
             return true;
         }
 
-        inline fn finishTeamOpen(self: *Self) void {
-            _ = self.team_state.fetchAnd(~team_opening_bit, .release);
+        inline fn finishTeamOpen(self: *Self, count: usize) void {
+            self.team_state.store((count << team_credits_shift) | team_reserved_bit, .release);
         }
 
         fn releaseTeamCredits(self: *Self, count: usize) void {
@@ -865,7 +867,7 @@ pub fn Pool(comptime Ctx: type) type {
             if (count != self.spawned_background or count < 2 or count >= self.active_team.completions.len) return null;
             if (!self.tryReserveTeam(owner, count)) return null;
             const cold = self.active_team.open(count);
-            self.finishTeamOpen();
+            self.finishTeamOpen(count);
             if (cold != 0) {
                 @branchHint(.unlikely);
                 self.wakeWorkers(cold, wake_active);
@@ -892,8 +894,15 @@ pub fn Pool(comptime Ctx: type) type {
             if (count != self.spawned_background or count < 2 or count >= self.adaptive_team.completions.len) return false;
             if (!self.tryReserveTeam(owner, count)) return false;
             self.adaptive_team.open();
-            self.finishTeamOpen();
+            self.finishTeamOpen(count);
             return true;
+        }
+
+        pub fn admitAdaptiveTeam(self: *Self, count: usize, timeout_ns: u64, spins: usize) void {
+            const missing = self.adaptive_team.beginAdmit(count);
+            if (missing == 0) return;
+            self.wakeAdaptiveTeam(@intCast(count));
+            self.adaptive_team.waitForAdmit(count, self.io, timeout_ns, spins);
         }
 
         /// Single-caller fast path for ordinary flat Pool/Worker dispatch:
@@ -997,7 +1006,7 @@ pub fn Pool(comptime Ctx: type) type {
                     continue;
                 }
 
-                if (self.adaptive_team.enlist(seen_adaptive)) |entry| {
+                if (self.adaptive_team.enlist(seen_adaptive, self.io)) |entry| {
                     var task = w.beginFlat();
                     seen_adaptive = self.adaptive_team.runWorker(&task, w.index, entry, self);
                     continue;
@@ -1052,7 +1061,7 @@ pub fn Pool(comptime Ctx: type) type {
 
                 const woke_hint = self.ready_epoch.load(.acquire) & wake_tag_mask;
                 if (woke_hint == wake_adaptive) {
-                    if (self.adaptive_team.enlist(seen_adaptive)) |entry| {
+                    if (self.adaptive_team.enlist(seen_adaptive, self.io)) |entry| {
                         var task = w.beginFlat();
                         seen_adaptive = self.adaptive_team.runWorker(&task, w.index, entry, self);
                         continue;

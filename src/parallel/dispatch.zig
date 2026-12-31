@@ -197,29 +197,36 @@ fn dispatchAdaptive(
     context: *anyopaque,
     lanes: usize,
     shape: ?Shape,
+    comptime allow_local_cold: bool,
     comptime run: *const fn (@TypeOf(task), *anyopaque, usize) void,
 ) void {
     var remaining = lanes;
-    const cold = if (builtin.os.tag == .macos and shape != null)
-        pool.adaptive_team.coldPlan(lanes - 1, shape.?, run, pool.io)
+    const cold = if (comptime (builtin.os.tag == .macos and allow_local_cold))
+        (if (shape) |s| pool.adaptive_team.coldPlan(lanes - 1, s, run, pool.io) else @TypeOf(pool.adaptive_team).Cold{})
     else
         @TypeOf(pool.adaptive_team).Cold{};
     if (cold.start) |start| {
         const budget = @TypeOf(pool.adaptive_team).max_local_work_ns;
+        var check_budget = true;
         while (remaining != 0) {
             remaining -= 1;
             run(task, context, remaining);
-            if (remaining > 1) {
-                const elapsed = start.durationTo(std.Io.Clock.awake.now(pool.io)).nanoseconds;
-                if (elapsed * @as(i96, @intCast(lanes)) > budget * @as(i96, @intCast(lanes - remaining)))
-                    break;
+            if (check_budget and remaining > 1) {
+                const done = lanes - remaining;
+                if (done == 1 or (done & 3) == 0) {
+                    const elapsed = start.durationTo(std.Io.Clock.awake.now(pool.io)).nanoseconds;
+                    if (elapsed * @as(i96, @intCast(lanes)) > budget * @as(i96, @intCast(done)))
+                        break;
+                    if (done == 1 and lanes <= 8 and elapsed * @as(i96, @intCast(lanes * 2)) <= budget)
+                        check_budget = false;
+                }
             }
         }
         if (remaining != 0) pool.adaptive_team.recordCold(lanes - 1, shape.?, run, true);
         if (remaining == 0) return;
     }
     const width = remaining - 1;
-    const round = pool.adaptive_team.publish(width, pool.spawned_background, context, shape, run);
+    const round = pool.adaptive_team.publish(width, pool.spawned_background, context, shape, allow_local_cold, run);
     if (round.wake_count != 0) pool.wakeAdaptiveTeam(round.wake_count);
     pool.adaptive_team.assist(task, width, round, context, shape, run, pool.io, cold.sample);
 }
@@ -253,7 +260,7 @@ fn foldStaticAdaptive(
     };
     const slots = pool.adaptive_team.completions.ptr;
     var state = State{ .slots = slots, .runner = runner, .size = count / lanes, .extra = count % lanes };
-    dispatchAdaptive(pool, task, &state, lanes, .{ .items = count, .chunks = lanes }, State.run);
+    dispatchAdaptive(pool, task, &state, lanes, .{ .items = count, .chunks = lanes }, true, State.run);
     var total = identity;
     for (slots[0..lanes]) |*slot| {
         const result: *const T = @ptrCast(&slot.result.bytes);
@@ -382,6 +389,8 @@ fn runDynamicLanes(
                 }
             }
             var batch: usize = 1;
+            var heavy_streak: usize = 0;
+            var skip_clock: usize = 0;
             var last_time = std.Io.Clock.awake.now(self.io);
             while (true) {
                 var claim_size = batch;
@@ -399,15 +408,27 @@ fn runDynamicLanes(
                 const end = @min(first +| claim_size, self.results.len);
                 for (first..end) |index| self.execute(t, index);
                 if (first >= self.tail_start) continue;
+                if (skip_clock != 0) {
+                    skip_clock -= 1;
+                    if (skip_clock == 0) last_time = std.Io.Clock.awake.now(self.io);
+                    continue;
+                }
                 const now = std.Io.Clock.awake.now(self.io);
                 const elapsed_ns = last_time.durationTo(now).nanoseconds;
                 last_time = now;
                 const ran_ns = @as(i96, @intCast(end - first)) * fast_chunk_ns;
                 if (elapsed_ns < ran_ns) {
+                    heavy_streak = 0;
                     const mult: usize = if (elapsed_ns * 4 < ran_ns) 4 else 2;
                     batch = @min(self.max_batch, batch * mult);
                 } else {
                     batch = 1;
+                    if (elapsed_ns >= ran_ns * 4) {
+                        heavy_streak += 1;
+                        if (heavy_streak >= 2) skip_clock = 7;
+                    } else {
+                        heavy_streak = 0;
+                    }
                 }
             }
         }
@@ -434,15 +455,16 @@ fn runDynamicLanes(
             State.run(t, raw);
         }
     };
+    const shape = Shape{ .items = count, .chunks = results.len };
     if (comptime @TypeOf(team) != void) {
-        team.dispatch(task, &state, lanes, TeamRun.run);
+        team.dispatchDynamic(task, &state, lanes, shape, TeamRun.run);
         return;
     }
     if (allow_direct and lanes > 2 and lanes <= pool.parallelWorkerCount() and
         pool.tryOpenDirectAdaptive(task.worker, pool.spawned_background))
     {
         defer pool.closeAdaptiveTeam();
-        dispatchAdaptive(pool, task, &state, lanes, null, TeamRun.run);
+        dispatchAdaptive(pool, task, &state, lanes, shape, false, TeamRun.run);
         return;
     }
     const Fut = core.Future(P.Context, *anyopaque, void);
@@ -519,7 +541,7 @@ fn runStaticLanes(
         pool.tryOpenDirectAdaptive(task.worker, pool.spawned_background))
     {
         defer pool.closeAdaptiveTeam();
-        dispatchAdaptive(pool, task, &state, lanes, .{ .items = count, .chunks = results.len }, TeamRun.run);
+        dispatchAdaptive(pool, task, &state, lanes, .{ .items = count, .chunks = results.len }, true, TeamRun.run);
         return;
     }
     const Fut = core.Future(P.Context, StaticInput, void);

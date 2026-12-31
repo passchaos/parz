@@ -49,13 +49,15 @@ pub fn parallelFold(
     const Exec = struct {
         fn exec(t: *Tm, input: Input) anyerror!T {
             const runner = input.runner;
+            const shared_val = runner.shared.*;
+            const worker = t.worker;
             var acc = runner.identity;
             var i = input.chunk.start;
             while (i < input.chunk.end) {
                 try checkCancel(runner.cancel);
                 const block_end = @min(i +| cancel_block, input.chunk.end);
                 while (i < block_end) : (i += 1) {
-                    acc = combine(acc, try map(t.worker, runner.shared.*, i));
+                    acc = combine(acc, try map(worker, shared_val, i));
                 }
             }
             try checkCancel(runner.cancel);
@@ -115,13 +117,15 @@ pub fn parallelFoldInfallible(
     const Exec = struct {
         fn exec(t: *Tm, input: Input) anyerror!T {
             const runner = input.runner;
+            const shared_val = runner.shared.*;
+            const worker = t.worker;
             var acc = runner.identity;
             var i = input.chunk.start;
             while (i < input.chunk.end) {
                 try checkCancel(runner.cancel);
                 const block_end = @min(i +| cancel_block, input.chunk.end);
                 while (i < block_end) : (i += 1) {
-                    acc = combine(acc, map(t.worker, runner.shared.*, i));
+                    acc = combine(acc, map(worker, shared_val, i));
                 }
             }
             try checkCancel(runner.cancel);
@@ -131,10 +135,12 @@ pub fn parallelFoldInfallible(
     const ExecValue = struct {
         fn exec(t: *Tm, input: Input) T {
             const runner = input.runner;
+            const shared_val = runner.shared.*;
+            const worker = t.worker;
             var acc = runner.identity;
             var i = input.chunk.start;
             while (i < input.chunk.end) : (i += 1) {
-                acc = combine(acc, map(t.worker, runner.shared.*, i));
+                acc = combine(acc, map(worker, shared_val, i));
             }
             return acc;
         }
