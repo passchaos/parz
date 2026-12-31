@@ -102,9 +102,9 @@ of the reported median.
 
 `run_flat.py` builds one native C kernel and calls it from ordinary parz
 dispatch, `parz.withTeam`, OpenMP `parallel for`, and a single persistent
-OpenMP region. The two schedulers use identical chunk boundaries and call
-the same kernel on every slice. The persistent OpenMP region keeps static
-spans per lane and uses native worksharing for dynamic schedules.
+OpenMP region. The schedulers use identical chunk boundaries and call the
+same kernel on every slice. The persistent OpenMP region keeps static spans
+per lane and uses native worksharing for dynamic schedules.
 
 ```sh
 python3 bench/compare/run_flat.py /tmp/parz-active --cpus 2,4,6,8,10,12
@@ -114,6 +114,23 @@ python3 bench/compare/run_flat.py /tmp/parz-passive --cpus 2,4,6,8,10,12 \
 
 `--wait adaptive` uses parz's bounded polling and compares it with passive
 OpenMP. The JSON report records both wait settings.
+
+Add Rayon with explicit engine selections. Cargo builds the locked Rayon
+version against the same C object as parz and OpenMP.
+
+```sh
+python3 bench/compare/run_flat.py /tmp/parz-rayon --cpus 2,4,6,8,10,12 \
+    --engine team --engine openmp_team --engine rayon --engine rayon_current_thread
+```
+
+`rayon` calls `ThreadPool::install` from outside the pool.
+`rayon_current_thread` uses `ThreadPoolBuilder::use_current_thread` so the
+caller participates directly. Both warm their pools before measuring.
+Rayon uses its built-in waiting policy. The dynamic case sets
+`with_max_len(1)` so idle workers can steal the small chunks in the heavy
+prefix. For Rayon, `startup_ns` times one no-op entry into the warm pool.
+When reusing `--binary`, keep its `flat_omp.o` beside it or supply a
+`--rayon-binary` linked with the same object.
 
 Set `--lanes` to the length of your Linux CPU list. Successful pinned runs
 verify worker placement and the OpenMP thread count. On macOS, omit
