@@ -76,7 +76,7 @@ def build(output, native_binary, rayon_binary, use_rayon):
     return native_binary, rayon_binary
 
 
-def process(binary, output, cpus, lanes, policy, name, engine, trial, qos_clamp=None):
+def process(binary, output, cpus, lanes, policy, name, engine, trial, qos_clamp=None, scope_rounds=0):
     kind, count, repetitions, idle_ms, chunks, schedule = CASES[name]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("OMP_", "KMP_", "GOMP_"))}
     if engine.startswith("openmp"):
@@ -98,6 +98,8 @@ def process(binary, output, cpus, lanes, policy, name, engine, trial, qos_clamp=
     cmd = [*prefix, str(binary), engine, policy, *map(str, (
         kind, count, lanes, cpus[-1] if cpus else -1, repetitions, idle_ms, chunks, trial, schedule,
     ))]
+    if scope_rounds:
+        cmd.append(str(scope_rounds))
     result = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=120)
     log = output / f"{name}-{engine}-{trial}.log"
     log.write_text(result.stdout + result.stderr)
@@ -126,6 +128,8 @@ def main():
     parser.add_argument("--qos-clamp", choices=("utility", "background"), help="apply a macOS taskpolicy clamp")
     parser.add_argument("--lanes", type=int, default=6)
     parser.add_argument("--rounds", type=int, default=7)
+    parser.add_argument("--scope-rounds", type=int, choices=(1, 2, 4, 8),
+                        help="include scope entry and exit around this many rounds per timed batch")
     parser.add_argument("--wait", default="active", choices=("active", "passive", "adaptive"))
     parser.add_argument("--case", action="append", choices=CASES)
     parser.add_argument("--engine", action="append", choices=ENGINES + RAYON_ENGINES)
@@ -164,13 +168,18 @@ def main():
     }
     if use_rayon:
         report["rayon_wait"] = "runtime default"
+    if args.scope_rounds:
+        report["scope_rounds"] = args.scope_rounds
     for case in args.case or CASES:
         runs = {engine: [] for engine in engines}
         for trial in range(args.rounds):
             order = engines if trial % 2 == 0 else engines[::-1]
             for engine in order:
                 selected = rayon_binary if engine in RAYON_ENGINES else binary
-                runs[engine].append(process(selected, output, cpus, args.lanes, args.wait, case, engine, trial, args.qos_clamp))
+                runs[engine].append(process(
+                    selected, output, cpus, args.lanes, args.wait, case, engine, trial,
+                    args.qos_clamp, args.scope_rounds,
+                ))
         checksums = {row["checksum"] for group in runs.values() for row in group}
         if len(checksums) != 1:
             raise SystemExit(f"{case}: cross-engine checksum mismatch")
@@ -178,6 +187,11 @@ def main():
         for engine, group in runs.items():
             row = {key: statistics.median(run[key] for run in group) for key in TIMINGS}
             row["speedup"] = row["serial_ns"] / row["parallel_ns"]
+            if args.scope_rounds and engine != engines[0]:
+                row["wins_vs_first"] = sum(
+                    run["parallel_ns"] < first["parallel_ns"]
+                    for run, first in zip(group, runs[engines[0]])
+                )
             if CASES[case][3] != 0:
                 idle_cpu = [sample["parallel_idle_cpu_ns"] for run in group for sample in run["samples"]]
                 idle_wall = [sample["parallel_idle_wall_ns"] for run in group for sample in run["samples"]]

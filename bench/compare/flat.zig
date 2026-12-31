@@ -24,11 +24,14 @@ extern fn flat_kernel(kind: c_uint, data: [*]const u64, start: usize, end: usize
 extern fn flat_pin(cpu: c_int) c_int;
 extern fn flat_openmp(c: *const Case) u64;
 extern fn flat_openmp_check(c: *const Case) c_int;
+extern fn flat_openmp_scope(c: *const Case, expected: u64, count: usize) c_int;
 extern fn flat_openmp_team(c: *const Case, expected: u64, samples: [*]Sample, count: usize, startup_ns: *u64) c_int;
 
 const Trial = struct {
     case: Case,
     options: parz.ParallelOptions,
+    team_options: parz.TeamOptions,
+    scope_rounds: usize,
     checksum: u64,
     samples: [rounds]Sample = undefined,
     startup_begin: u64 = 0,
@@ -45,10 +48,28 @@ const Trial = struct {
     fn runTeam(team: *parz.Team(void), self: *Trial) anyerror!void {
         self.startup_ns = flat_now() - self.startup_begin;
         if (team.laneCount() != self.case.lanes) return error.TeamCountMismatch;
-        try self.measure(team);
+        try self.measure(team, null);
     }
 
-    fn measure(self: *Trial, executor: anytype) !void {
+    fn runScope(team: *parz.Team(void), self: *Trial) anyerror!void {
+        if (team.laneCount() != self.case.lanes) return error.TeamCountMismatch;
+        try self.runRounds(team, false, self.scope_rounds);
+    }
+
+    inline fn runRounds(self: *Trial, executor: anytype, serial: bool, count: usize) !void {
+        const c = &self.case;
+        for (0..count) |_| {
+            const result = if (serial)
+                flat_kernel(c.kind, c.data, 0, c.count)
+            else if (comptime @TypeOf(executor) == void)
+                flat_openmp(c)
+            else
+                try parz.parallelFoldRangeInfallible(executor, u64, c, c.count, self.options, 0, map, sum);
+            if (result != self.checksum) return error.ChecksumMismatch;
+        }
+    }
+
+    fn measure(self: *Trial, executor: anytype, comptime scope_engine: ?Engine) !void {
         const c = &self.case;
         // Round zero warms up both paths before recording samples.
         for (0..rounds + 1) |round| {
@@ -58,13 +79,18 @@ const Trial = struct {
                 flat_idle(c.idle_ms, &idle);
                 const start = flat_now();
                 for (0..c.repetitions) |_| {
-                    const result = if (serial)
-                        flat_kernel(c.kind, c.data, 0, c.count)
-                    else if (comptime @TypeOf(executor) == void)
-                        flat_openmp(c)
-                    else
-                        try parz.parallelFoldRangeInfallible(executor, u64, c, c.count, self.options, 0, map, sum);
-                    if (result != self.checksum) return error.ChecksumMismatch;
+                    if (comptime scope_engine) |engine| {
+                        if (serial) {
+                            try self.runRounds({}, true, self.scope_rounds);
+                        } else switch (engine) {
+                            .team => try parz.withTeam(executor, self.team_options, self, runScope),
+                            .openmp_team => if (flat_openmp_scope(c, self.checksum, self.scope_rounds) != 0)
+                                return error.ChecksumMismatch,
+                            .pool, .openmp => try self.runRounds(executor, false, self.scope_rounds),
+                        }
+                    } else {
+                        try self.runRounds(executor, serial, 1);
+                    }
                 }
                 const ns = (flat_now() - start) / c.repetitions;
                 if (round != 0) {
@@ -105,8 +131,9 @@ pub fn main(init: std.process.Init) !void {
     const chunks_per_lane = try int(usize, &it);
     const phase = try int(c_uint, &it);
     const schedule = std.meta.stringToEnum(parz.ParallelSchedule, try arg(&it)) orelse return error.UnknownSchedule;
+    const scope_rounds = if (it.next()) |value| try std.fmt.parseInt(usize, value, 10) else 0;
     const chunks = lanes *| chunks_per_lane;
-    if (lanes == 0 or lanes > 64 or kind > 2 or repetitions == 0 or chunks == 0 or chunks > count)
+    if (lanes == 0 or lanes > 64 or kind > 2 or repetitions == 0 or chunks == 0 or chunks > count or scope_rounds > 8)
         return error.InvalidCase;
 
     const data = try init.gpa.alloc(u64, count);
@@ -127,6 +154,8 @@ pub fn main(init: std.process.Init) !void {
             .caller_cpu = caller_cpu,
         },
         .options = .{ .serial_threshold = 0, .max_chunks = chunks, .chunks_per_worker = chunks_per_lane, .schedule = schedule },
+        .team_options = .{ .wait_policy = policy, .startup_timeout_ns = 200 * std.time.ns_per_ms },
+        .scope_rounds = scope_rounds,
         .checksum = flat_kernel(kind, data.ptr, 0, count),
     };
 
@@ -154,23 +183,24 @@ pub fn main(init: std.process.Init) !void {
             if (flat_pin(caller_cpu) != 0) return error.PinCallerFailed;
             const caller = pool.claimFlatCaller() orelse return error.CallerUnavailable;
             defer pool.releaseCaller(caller);
-            if (engine == .team) {
+            if (scope_rounds != 0) {
+                if (engine == .team) try trial.measure(caller, .team) else try trial.measure(caller, .pool);
+            } else if (engine == .team) {
                 trial.startup_begin = flat_now();
-                try parz.withTeam(caller, .{
-                    .wait_policy = policy,
-                    .startup_timeout_ns = 200 * std.time.ns_per_ms,
-                }, &trial, Trial.runTeam);
+                try parz.withTeam(caller, trial.team_options, &trial, Trial.runTeam);
             } else {
-                try trial.measure(caller);
+                try trial.measure(caller, null);
             }
         },
         .openmp, .openmp_team => {
             if (flat_openmp_check(&trial.case) != 0) return error.OpenMPPlacementMismatch;
-            if (engine == .openmp_team) {
+            if (scope_rounds != 0) {
+                if (engine == .openmp_team) try trial.measure({}, .openmp_team) else try trial.measure({}, .openmp);
+            } else if (engine == .openmp_team) {
                 if (flat_openmp_team(&trial.case, trial.checksum, &trial.samples, rounds, &trial.startup_ns) != 0)
                     return error.OpenMPTeamFailed;
             } else {
-                try trial.measure({});
+                try trial.measure({}, null);
             }
         },
     }

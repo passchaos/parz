@@ -45,6 +45,7 @@ struct Trial {
     lanes: usize,
     chunks: usize,
     repetitions: usize,
+    scope_rounds: usize,
     idle_ms: c_uint,
     phase: usize,
     dynamic: bool,
@@ -55,33 +56,31 @@ impl Trial {
         unsafe { flat_kernel(self.kind, self.data.as_ptr(), range.start, range.end) }
     }
 
-    fn parallel(&self, pool: &ThreadPool) -> u64 {
+    fn fold(&self) -> u64 {
         let size = self.data.len() / self.chunks;
         let extra = self.data.len() % self.chunks;
         let kernel = |chunk| self.kernel(span(size, extra, chunk));
-        pool.install(|| {
-            if self.dynamic {
-                // Expose the same fine-grained chunks as OpenMP's dynamic
-                // schedule. The default splitter can put the heavy prefix
-                // inside a single, already-running serial leaf.
-                (0..self.chunks)
-                    .into_par_iter()
-                    .with_max_len(1)
-                    .map(kernel)
-                    .reduce(|| 0, u64::wrapping_add)
-            } else {
-                let chunks_per_part = self.chunks / self.lanes;
-                let extra_parts = self.chunks % self.lanes;
-                (0..self.lanes)
-                    .into_par_iter()
-                    .map(|index| {
-                        span(chunks_per_part, extra_parts, index)
-                            .map(kernel)
-                            .fold(0u64, u64::wrapping_add)
-                    })
-                    .reduce(|| 0, u64::wrapping_add)
-            }
-        })
+        if self.dynamic {
+            // Expose the same fine-grained chunks as OpenMP's dynamic
+            // schedule. The default splitter can put the heavy prefix
+            // inside a single, already-running serial leaf.
+            (0..self.chunks)
+                .into_par_iter()
+                .with_max_len(1)
+                .map(kernel)
+                .reduce(|| 0, u64::wrapping_add)
+        } else {
+            let chunks_per_part = self.chunks / self.lanes;
+            let extra_parts = self.chunks % self.lanes;
+            (0..self.lanes)
+                .into_par_iter()
+                .map(|index| {
+                    span(chunks_per_part, extra_parts, index)
+                        .map(kernel)
+                        .fold(0u64, u64::wrapping_add)
+                })
+                .reduce(|| 0, u64::wrapping_add)
+        }
     }
 
     fn measure(&self, pool: &ThreadPool, checksum: u64) -> [Sample; ROUNDS] {
@@ -93,12 +92,21 @@ impl Trial {
                 unsafe { flat_idle(self.idle_ms, &mut idle) };
                 let start = now();
                 for _ in 0..self.repetitions {
-                    let result = if serial {
-                        self.kernel(0..self.data.len())
+                    if serial {
+                        for _ in 0..self.scope_rounds {
+                            assert_eq!(
+                                self.kernel(0..self.data.len()),
+                                checksum,
+                                "checksum mismatch"
+                            );
+                        }
                     } else {
-                        self.parallel(pool)
-                    };
-                    assert_eq!(result, checksum, "checksum mismatch");
+                        pool.install(|| {
+                            for _ in 0..self.scope_rounds {
+                                assert_eq!(self.fold(), checksum, "checksum mismatch");
+                            }
+                        });
+                    }
                 }
                 let ns = (now() - start) / self.repetitions as u64;
                 if round != 0 {
@@ -119,7 +127,7 @@ impl Trial {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    assert_eq!(args.len(), 12);
+    assert!((12..=13).contains(&args.len()));
     let engine = args[1].as_str();
     let current_thread = match engine {
         "rayon" => false,
@@ -139,9 +147,10 @@ fn main() {
         "dynamic" => true,
         _ => panic!("invalid schedule"),
     };
+    let scope_rounds = args.get(12).map_or(1, |value| value.parse().unwrap());
     let chunks = lanes.checked_mul(chunks_per_lane).unwrap();
     assert!(kind <= 2 && (1..=64).contains(&lanes) && (1..=count).contains(&chunks));
-    assert!(repetitions > 0);
+    assert!(repetitions > 0 && (1..=8).contains(&scope_rounds));
 
     let mut cpus = std::env::var("PARZ_COMPARE_CPUS")
         .unwrap_or_default()
@@ -181,6 +190,7 @@ fn main() {
         lanes,
         chunks,
         repetitions,
+        scope_rounds,
         idle_ms,
         phase,
         dynamic,

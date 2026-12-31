@@ -159,3 +159,22 @@ each batch.
 The [three-device comparison](../../docs/validation/2026-12-31-openmp-rayon/)
 includes runtime source links, paired timings, and the adaptive completion
 trials.
+
+Pass `--scope-rounds 1`, `2`, `4`, or `8` to measure a whole batch.
+`team` enters and exits one `withTeam` per batch. `openmp_team` enters
+and exits one native parallel region, using a combined `parallel for`
+for a single round. Both Rayon engines execute the batch in a single
+`ThreadPool::install`. `pool` and `openmp` issue one standalone
+dispatch per round. Every round checks the same result.
+
+```sh
+python3 bench/compare/run_flat.py /tmp/parz-scope --cpus 2,4,6,8,10,12 \
+    --scope-rounds 4 --case scan-64k-hot --case scan-64k-gap-1 \
+    --engine team --engine pool --engine openmp_team --engine openmp \
+    --engine rayon_current_thread --engine rayon
+```
+
+Pool creation and any inter-batch idle interval are outside the timer.
+`serial_ns`, `parallel_ns`, and p90 are per complete batch with
+`--scope-rounds`. The [short-batch measurements](../../docs/validation/2026-12-31-scope/)
+include hot and 1 ms idle cases on the three devices.

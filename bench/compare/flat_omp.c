@@ -84,6 +84,37 @@ uint64_t flat_openmp(const struct flat_case *c) {
     return total;
 }
 
+int flat_openmp_scope(const struct flat_case *c, uint64_t expected, size_t rounds) {
+    if (rounds == 1) return flat_openmp(c) != expected;
+
+    const size_t size = c->count / c->chunks;
+    const size_t extra = c->count % c->chunks;
+    uint64_t total = 0;
+    int fail = 0;
+    #pragma omp parallel num_threads(c->lanes)
+    {
+        const int caller = omp_get_thread_num() == 0;
+        for (size_t round = 0; round < rounds; ++round) {
+            if (c->dynamic) {
+                #pragma omp for schedule(dynamic, 1) reduction(+:total)
+                for (size_t i = 0; i < c->chunks; ++i) total += span(c, i, size, extra);
+            } else {
+                #pragma omp for schedule(static) reduction(+:total)
+                for (size_t i = 0; i < c->chunks; ++i) total += span(c, i, size, extra);
+            }
+            if (caller) {
+                fail |= total != expected;
+                total = 0;
+            }
+            // The caller consumes this result before the next round can start.
+            if (round + 1 < rounds) {
+                #pragma omp barrier
+            }
+        }
+    }
+    return fail;
+}
+
 int flat_pin(int cpu) {
     if (cpu < 0) return 0;
 #ifdef __linux__
