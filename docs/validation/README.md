@@ -5,6 +5,9 @@ summaries where applicable, and raw logs, patches, or assembly snapshots. The
 reports describe the code state and host at measurement time; re-run the
 benchmarks to verify a claim on another machine.
 
+- Cold adaptive scopes, measured wake phases, and Linux wake fanout with
+  same-kernel OpenMP and Rayon controls on all three devices.
+  [2026-12-31 adaptive wake width](2026-12-31-adaptive-wake-width/README.md)
 - Active scope latency, resident controls, and OpenMP/Rayon comparisons
   on three devices.
   [2026-12-31 pool-owned rounds](2026-12-31-pooled-active-rounds/README.md)

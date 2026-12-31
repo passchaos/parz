@@ -4,6 +4,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+pub const Shape = struct {
+    items: usize,
+    chunks: usize,
+};
+
 pub const max_workers = @min(63, @bitSizeOf(usize) - 1);
 const count_mask: usize = std.math.maxInt(u6);
 const present_step: usize = 1 << 6;
@@ -32,8 +37,31 @@ pub fn AdaptiveTeam(comptime Task: type) type {
             context: *anyopaque,
         };
         pub const Completion = @import("team_slot.zig").Slot;
-        pub const Round = struct { generation: u32, tickets: bool };
+        pub const Round = struct {
+            generation: u32,
+            tickets: bool,
+            wake_count: u32,
+            sample: bool,
+        };
         const Ticket = struct { lane: usize, generation: u32, relay: u32 };
+        const Observation = struct {
+            run: ?Run = null,
+            shape: Shape = .{ .items = 0, .chunks = 0 },
+            width: usize = 0,
+            wide: bool = false,
+            until_refresh: u8 = 0,
+
+            fn matches(self: Observation, shape: Shape, width: usize, run: Run) bool {
+                return self.run == run and self.width == width and
+                    self.shape.items == shape.items and self.shape.chunks == shape.chunks;
+            }
+        };
+        // Linux can wake several waiters with a count-limited futex syscall.
+        // Other targets keep the one-worker notification and ticket relay.
+        const measure_wake = builtin.os.tag == .linux;
+        const wake_all_limit = 8;
+        const min_span_ns = 2500;
+        const refresh_interval = 8;
 
         pub const Entry = struct { ticket: ?Ticket };
 
@@ -41,6 +69,8 @@ pub fn AdaptiveTeam(comptime Task: type) type {
         command: Command = undefined,
         generation: u32 = 0,
         completions: []Completion = &.{},
+        /// Only the reserved scope's owner reads and updates this observation.
+        observation: if (measure_wake) Observation else void = if (measure_wake) .{} else {},
 
         pub fn open(self: *Self) void {
             _ = self.token.fetchOr(open_bit, .monotonic);
@@ -57,7 +87,7 @@ pub fn AdaptiveTeam(comptime Task: type) type {
         }
 
         /// Only the reservation owner publishes a round, after the prior one joins.
-        pub fn publish(self: *Self, width: usize, workers: usize, context: *anyopaque, run: Run) Round {
+        pub fn publish(self: *Self, width: usize, workers: usize, context: *anyopaque, shape: ?Shape, run: Run) Round {
             var generation = self.generation + 1;
             if (generation > generation_limit) {
                 // Invalidate the old command before clearing the epochs
@@ -73,9 +103,27 @@ pub fn AdaptiveTeam(comptime Task: type) type {
             while (true) {
                 const present = previous & present_mask;
                 const tickets = present != workers * present_step;
-                const mode = if (tickets) ticket_bit | relay_bit else 0;
-                previous = self.token.cmpxchgWeak(previous, open_bit | command | present | mode, .release, .monotonic) orelse
-                    return .{ .generation = generation, .tickets = tickets };
+                const can_sample = measure_wake and shape != null and present == 0 and width >= 2 and width <= wake_all_limit;
+                const matches = if (comptime measure_wake)
+                    can_sample and self.observation.matches(shape.?, width, run)
+                else
+                    false;
+                const wide = if (comptime measure_wake) matches and self.observation.wide else false;
+                const sample = if (comptime measure_wake)
+                    can_sample and (!matches or self.observation.until_refresh == 0)
+                else
+                    false;
+                const mode = if (tickets) ticket_bit | (if (wide) @as(usize, 0) else relay_bit) else 0;
+                const wake_count: u32 = if (tickets) (if (wide) @intCast(width) else 1) else 0;
+                previous = self.token.cmpxchgWeak(previous, open_bit | command | present | mode, .release, .monotonic) orelse {
+                    if (measure_wake and matches and !sample) self.observation.until_refresh -= 1;
+                    return .{
+                        .generation = generation,
+                        .tickets = tickets,
+                        .wake_count = wake_count,
+                        .sample = sample,
+                    };
+                };
             }
         }
 
@@ -166,16 +214,32 @@ pub fn AdaptiveTeam(comptime Task: type) type {
             width: usize,
             round: Round,
             context: *anyopaque,
+            shape: ?Shape,
             comptime run: Run,
             io: std.Io,
         ) void {
-            run(task, context, width);
             if (!round.tickets) {
+                run(task, context, width);
                 for (self.completions[0..width]) |*slot| {
                     while (slot.epoch.load(.acquire) != round.generation) std.atomic.spinLoopHint();
                 }
                 return;
             }
+
+            if (measure_wake and round.sample) {
+                // The owner's fixed span supplies a work sample. Reuse it
+                // for matching cold rounds and refresh it periodically.
+                const start = std.Io.Clock.awake.now(io);
+                run(task, context, width);
+                const elapsed = start.durationTo(std.Io.Clock.awake.now(io));
+                self.observation = .{
+                    .run = run,
+                    .shape = shape.?,
+                    .width = width,
+                    .wide = elapsed.nanoseconds >= min_span_ns,
+                    .until_refresh = refresh_interval - 1,
+                };
+            } else run(task, context, width);
             var pending = (@as(usize, 1) << @intCast(width)) - 1;
             var word = self.token.load(.monotonic);
             while (word & count_mask != 0) : (word = self.token.load(.monotonic)) {
@@ -242,20 +306,20 @@ test "adaptive rounds clear stale completions when the generation wraps" {
     var caller = Probe{ .value = 17 };
     var tasks = [2]Probe{ .{ .value = 3 }, .{ .value = 5 } };
     var frame = Probe.Frame{};
-    const cold = mailbox.publish(2, tasks.len, &frame, Probe.run);
+    const cold = mailbox.publish(2, tasks.len, &frame, null, Probe.run);
     try std.testing.expect(cold.tickets);
     for (&tasks) |*task| {
         const entry = mailbox.enlist(0).?;
         mailbox.runTicket(task, entry.ticket.?, scheduler);
     }
-    mailbox.assist(&caller, 2, cold, &frame, Probe.run, scheduler.io);
+    mailbox.assist(&caller, 2, cold, &frame, null, Probe.run, scheduler.io);
     try std.testing.expectEqual([3]usize{ 5, 3, 17 }, frame.values);
 
     mailbox.generation = generation_limit;
     // The old ticket round used generation 1, which would look complete
     // to the caller (and the worker) if its epochs survived the wrap.
     frame = .{};
-    const narrow = mailbox.publish(1, tasks.len, &frame, Probe.run);
+    const narrow = mailbox.publish(1, tasks.len, &frame, null, Probe.run);
     try std.testing.expect(!narrow.tickets);
     try std.testing.expectEqual(@as(u32, 1), narrow.generation);
     for (&completions) |*slot| try std.testing.expectEqual(@as(u32, 0), slot.epoch.load(.acquire));
@@ -267,6 +331,47 @@ test "adaptive rounds clear stale completions when the generation wraps" {
         thread.* = try std.Thread.spawn(.{}, Harness.workerMain, .{ &mailbox, task, index, scheduler });
         launched += 1;
     }
-    mailbox.assist(&caller, 1, narrow, &frame, Probe.run, scheduler.io);
+    mailbox.assist(&caller, 1, narrow, &frame, null, Probe.run, scheduler.io);
     try std.testing.expectEqual([3]usize{ 3, 17, 0 }, frame.values);
+}
+
+test "adaptive wake observations match fixed spans and expire after repeated cold rounds" {
+    if (comptime builtin.os.tag != .linux or builtin.single_threaded) return error.SkipZigTest;
+
+    const Probe = struct {
+        fn run(_: *@This(), raw: *anyopaque, lane: usize) void {
+            const calls: *[3]usize = @ptrCast(@alignCast(raw));
+            calls[lane] += 1;
+        }
+    };
+    const Mailbox = AdaptiveTeam(Probe);
+    const shape = Shape{ .items = 600, .chunks = 3 };
+    var mailbox = Mailbox{};
+    var caller = Probe{};
+    var calls: [3]usize = @splat(0);
+    mailbox.open();
+    defer mailbox.close();
+
+    mailbox.observation = .{
+        .run = Probe.run,
+        .shape = shape,
+        .width = 2,
+        .wide = true,
+        .until_refresh = Mailbox.refresh_interval - 1,
+    };
+    for (0..Mailbox.refresh_interval) |round_index| {
+        const round = mailbox.publish(2, 2, &calls, shape, Probe.run);
+        try std.testing.expectEqual(@as(u32, 2), round.wake_count);
+        try std.testing.expectEqual(round_index + 1 == Mailbox.refresh_interval, round.sample);
+        try std.testing.expectEqual(@as(usize, 0), mailbox.token.load(.monotonic) & relay_bit);
+        mailbox.assist(&caller, 2, round, &calls, shape, Probe.run, std.testing.io);
+        try std.testing.expectEqual([3]usize{ round_index + 1, round_index + 1, round_index + 1 }, calls);
+    }
+
+    const changed = Shape{ .items = shape.items, .chunks = shape.chunks * 2 };
+    const round = mailbox.publish(2, 2, &calls, changed, Probe.run);
+    try std.testing.expectEqual(@as(u32, 1), round.wake_count);
+    try std.testing.expect(round.sample);
+    try std.testing.expect(mailbox.token.load(.monotonic) & relay_bit != 0);
+    mailbox.assist(&caller, 2, round, &calls, changed, Probe.run, std.testing.io);
 }

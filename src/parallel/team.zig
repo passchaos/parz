@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("../core.zig");
+const Shape = @import("../scheduler/adaptive_team.zig").Shape;
 
 const max_lanes = 64;
 const sealed = @as(usize, 1) << (@bitSizeOf(usize) - 1);
@@ -295,6 +296,11 @@ pub fn Team(comptime Ctx: type) type {
 
         /// Internal flat dispatch protocol. Call from the team's owner.
         pub fn dispatch(self: *Self, task: *Task, context: *anyopaque, lanes: usize, comptime run: Run) void {
+            self.dispatchStatic(task, context, lanes, null, run);
+        }
+
+        /// A fixed partition gives the adaptive team a comparable owner span.
+        pub fn dispatchStatic(self: *Self, task: *Task, context: *anyopaque, lanes: usize, shape: ?Shape, comptime run: Run) void {
             std.debug.assert(!self.running and lanes > 1 and lanes <= self.laneCount());
             self.running = true;
             defer self.running = false;
@@ -307,9 +313,9 @@ pub fn Team(comptime Ctx: type) type {
             if (self.pooled_adaptive) {
                 const pool = self.caller.pool;
                 const width = lanes - 1;
-                const round = pool.adaptive_team.publish(width, self.background_lanes, context, run);
-                if (round.tickets) pool.wakeAdaptiveTeam(1);
-                pool.adaptive_team.assist(task, width, round, context, run, pool.io);
+                const round = pool.adaptive_team.publish(width, self.background_lanes, context, shape, run);
+                if (round.wake_count != 0) pool.wakeAdaptiveTeam(round.wake_count);
+                pool.adaptive_team.assist(task, width, round, context, shape, run, pool.io);
                 return;
             }
             const generation = self.nextGeneration();

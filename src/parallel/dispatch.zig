@@ -193,7 +193,7 @@ fn foldStaticTeam(
     defer team.fold_results_in_use = false;
     const slots = team.foldSlots();
     var state = State{ .slots = slots, .runner = runner, .size = count / lanes, .extra = count % lanes };
-    team.dispatch(task, &state, lanes, State.run);
+    team.dispatchStatic(task, &state, lanes, .{ .items = count, .chunks = lanes }, State.run);
     var total = identity;
     for (slots[0..lanes]) |*slot| {
         const result: *const T = @ptrCast(&slot.result.bytes);
@@ -382,7 +382,7 @@ fn runStaticLanes(
                 LaneExec.run(t, .{ .state = raw, .lane = lane });
             }
         };
-        team.dispatch(task, &state, lanes, TeamRun.run);
+        team.dispatchStatic(task, &state, lanes, .{ .items = count, .chunks = results.len }, TeamRun.run);
         return;
     }
     const Fut = core.Future(P.Context, StaticInput, void);
