@@ -1,0 +1,328 @@
+diff --git a/src/parallel/team.zig b/src/parallel/team.zig
+index bed5736..bb81dec 100644
+--- a/src/parallel/team.zig
++++ b/src/parallel/team.zig
+@@ -77,6 +77,7 @@ pub fn Team(comptime Ctx: type) type {
+         expected: usize = 0,
+         joined: std.atomic.Value(usize) = .init(0),
+         ready: std.Io.Event = .unset,
++        admitted_mask: usize = undefined,
+         background_lanes: usize = 0,
+         publication: Publication = .{},
+         generation: u32 = 0,
+@@ -103,8 +104,20 @@ pub fn Team(comptime Ctx: type) type {
+             return if (count & sealed == 0) count else null;
+         }
+ 
+-        fn directWorker(raw_task: *anyopaque, raw_team: *anyopaque) void {
+-            workerLoop(@ptrCast(@alignCast(raw_task)), @ptrCast(@alignCast(raw_team)));
++        fn directWorker(comptime policy: WaitPolicy) *const fn (*anyopaque, *anyopaque) void {
++            return struct {
++                fn run(raw_task: *anyopaque, raw_team: *anyopaque) void {
++                    const task: *Task = @ptrCast(@alignCast(raw_task));
++                    const self: *Self = @ptrCast(@alignCast(raw_team));
++                    const io = task.worker.pool.io;
++                    // The first generation also publishes the admitted mask.
++                    // Its rank maps physical workers to contiguous lanes even
++                    // if some assignments were withdrawn.
++                    _ = waitForRound(&self.publication.token, 0, io, policy);
++                    const lower_workers = (@as(usize, 1) << @intCast(task.worker.index)) - 1;
++                    self.runRounds(task, @popCount(self.admitted_mask & lower_workers), io, policy);
++                }
++            }.run;
+         }
+ 
+         fn workerLoop(task: *Task, self: *Self) void {
+@@ -342,21 +355,25 @@ pub fn withTeam(
+     var team = T{ .caller = caller, .wait_policy = options.wait_policy };
+     if (requested == 0) return body(&team, shared);
+ 
+-    const work = T.PoolType.TeamWork{
+-        .context = @ptrCast(&team),
+-        .run = T.directWorker,
+-        .warm_spins = scope_spins * 4,
+-    };
+-    if (options.wait_policy == .active and options.startup_timeout_ns != 0 and pool.kickstartTeam(caller, requested, &work, &team.expected)) {
+-        for (team.completions[0 .. team.expected + 1]) |*slot| slot.epoch = .init(0);
+-        waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns, options.wait_policy);
+-        team.background_lanes = team.joined.fetchOr(sealed, .acq_rel);
+-        if (team.background_lanes != team.expected) pool.withdrawTeam();
+-        defer {
+-            if (team.background_lanes != 0) _ = team.publish(stop_generation | ticket_bit, team.background_lanes, 0);
+-            pool.joinTeamHandoff(scope_spins);
+-        }
+-        return body(&team, shared);
++    if (options.wait_policy != .passive and options.startup_timeout_ns != 0) {
++        const active = options.wait_policy == .active;
++        const work = T.PoolType.TeamWork{
++            .context = @ptrCast(&team),
++            .run = if (active) T.directWorker(.active) else T.directWorker(.adaptive),
++            .ready = &team.ready,
++            .warm_spins = if (active) scope_spins * 4 else 0,
++        };
++        if (pool.kickstartTeam(caller, requested, &work)) |cold| {
++            for (team.completions[0 .. requested + 1]) |*slot| slot.epoch = .init(0);
++            if (cold != 0) waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns, options.wait_policy);
++            team.admitted_mask = pool.sealTeam(requested);
++            team.background_lanes = @popCount(team.admitted_mask);
++            defer {
++                if (team.background_lanes != 0) _ = team.publish(stop_generation | ticket_bit, team.background_lanes, 0);
++                pool.joinTeamHandoff(scope_spins);
++            }
++            return body(&team, shared);
++        }
+     }
+ 
+     var task = caller.beginFlat();
+@@ -909,7 +926,9 @@ test "direct team holds its reservation against a concurrent caller" {
+     try std.testing.expectError(error.Stop, result);
+ 
+     for (0..4) |_| {
+-        try withTeam(caller, .{ .wait_policy = .active, .startup_timeout_ns = 1 }, {}, Check.checkTimed);
+-        try withTeam(caller, .{ .wait_policy = .active, .startup_timeout_ns = std.time.ns_per_s }, {}, Check.checkRestored);
++        for ([_]WaitPolicy{ .active, .adaptive }) |policy| {
++            try withTeam(caller, .{ .wait_policy = policy, .startup_timeout_ns = 1 }, {}, Check.checkTimed);
++            try withTeam(caller, .{ .wait_policy = policy, .startup_timeout_ns = std.time.ns_per_s }, {}, Check.checkRestored);
++        }
+     }
+ }
+diff --git a/src/scheduler/pool.zig b/src/scheduler/pool.zig
+index d57b9ba..a779feb 100644
+--- a/src/scheduler/pool.zig
++++ b/src/scheduler/pool.zig
+@@ -631,37 +631,39 @@ pub fn Pool(comptime Ctx: type) type {
+             self.wakeWorkersLocked(shared);
+         }
+ 
+-        /// Reserve the entire idle pool at an explicit scoped kickstart.
+-        /// Already offered jobs and existing execution reservations take priority.
+-        pub fn kickstartTeam(self: *Self, owner: *Worker(Ctx), count: usize, work: *const TeamWork, offered: *usize) bool {
+-            if (count != self.spawned_background or count < 2 or count > team_handoff_mod.max_workers) return false;
++        /// Reserve the entire idle pool and return the number of lanes that
++        /// still need to claim an assignment. Existing queued work has priority.
++        pub fn kickstartTeam(self: *Self, owner: *Worker(Ctx), count: usize, work: *const TeamWork) ?usize {
++            if (count != self.spawned_background or count < 2 or count > team_handoff_mod.max_workers) return null;
+             self.mutex.lockUncancelable(self.io);
+             defer self.mutex.unlock(self.io);
+             if (self.team_reserved or self.ready_owners.head != null or self.is_stopping.load(.monotonic) or
+                 !owner.active.load(.monotonic) or !owner.job_head.isTail() or !owner.shared_head.isTail())
+-                return false;
++                return null;
+ 
+             self.lockExecuteFree();
+             if (self.execute_free_count != self.execute_states.len or count > self.execute_free_count) {
+                 self.unlockExecuteFree();
+-                return false;
++                return null;
+             }
+             self.team_execute_count = count;
+             self.unlockExecuteFree();
+             self.team_reserved = true;
+-            offered.* = count;
+-            self.team_handoff.publish(work, count);
+-            self.wakeWorkersLocked(count);
+-            return true;
++            const cold = self.team_handoff.publish(work, count);
++            self.wakeWorkersLocked(cold);
++            return cold;
+         }
+ 
+-        pub fn withdrawTeam(self: *Self) void {
+-            const withdrawn = self.team_handoff.takePending();
+-            if (withdrawn == 0) return;
+-            self.team_handoff.complete(self.io, withdrawn);
+-            self.mutex.lockUncancelable(self.io);
+-            defer self.mutex.unlock(self.io);
+-            self.returnTeamStatesLocked(withdrawn);
++        pub fn sealTeam(self: *Self, count: usize) usize {
++            const pending = self.team_handoff.takePending();
++            if (pending != 0) {
++                const withdrawn = @popCount(pending);
++                self.team_handoff.complete(self.io, withdrawn);
++                self.mutex.lockUncancelable(self.io);
++                defer self.mutex.unlock(self.io);
++                self.returnTeamStatesLocked(withdrawn);
++            }
++            return team_handoff_mod.Handoff.workerMask(count) & ~pending;
+         }
+ 
+         pub fn joinTeamHandoff(self: *Self, spins: usize) void {
+@@ -706,24 +708,22 @@ pub fn Pool(comptime Ctx: type) type {
+             self.workers_ready.post(self.io);
+ 
+             const bit = team_handoff_mod.Handoff.workerBit(w.index);
+-            var warm_spins: usize = 0;
+-            var observed_epoch: u32 = 0;
++            var warm_assignment: ?*const TeamWork = null;
+             while (true) {
+-                while (warm_spins != 0 and !self.team_handoff.hasAssignment(bit) and
+-                    self.ready_epoch.load(.monotonic) == observed_epoch) : (warm_spins -= 1)
+-                {
+-                    std.atomic.spinLoopHint();
+-                }
+-                if (self.team_handoff.claim(bit)) |work| {
+-                    warm_spins = work.warm_spins;
++                if (warm_assignment orelse self.team_handoff.claim(bit, self.io)) |work| {
++                    const warm_spins = work.warm_spins;
+                     var task = w.beginFlat();
+                     work.run(@ptrCast(&task), work.context);
+-                    observed_epoch = self.ready_epoch.load(.monotonic);
++                    const observed_epoch = if (warm_spins != 0) self.ready_epoch.load(.monotonic) else 0;
++                    if (warm_spins != 0) self.team_handoff.enterStandby(bit);
+                     // No scope-owned data is used after completion.
+                     self.team_handoff.complete(self.io, 1);
++                    warm_assignment = if (warm_spins != 0)
++                        self.team_handoff.waitStandby(bit, &self.ready_epoch, observed_epoch, warm_spins)
++                    else
++                        null;
+                     continue;
+                 }
+-                warm_spins = 0;
+ 
+                 self.mutex.lockUncancelable(self.io);
+                 if (self.is_stopping.load(.monotonic)) {
+diff --git a/src/scheduler/team_handoff.zig b/src/scheduler/team_handoff.zig
+index 2939211..34c4086 100644
+--- a/src/scheduler/team_handoff.zig
++++ b/src/scheduler/team_handoff.zig
+@@ -9,11 +9,13 @@ const waiting: u32 = 1 << 31;
+ pub const Work = struct {
+     context: *anyopaque,
+     run: *const fn (*anyopaque, *anyopaque) void,
++    ready: *std.Io.Event,
+     warm_spins: usize,
+ };
+ 
+ pub const Handoff = struct {
+     available: std.atomic.Value(usize) = .init(0),
++    standby: std.atomic.Value(usize) = .init(0),
+     work: *const Work = undefined,
+     outstanding: std.atomic.Value(u32) = .init(0),
+ 
+@@ -21,25 +23,54 @@ pub const Handoff = struct {
+         return if (index < max_workers) @as(usize, 1) << @intCast(index) else 0;
+     }
+ 
+-    /// The available mask publishes the assignment and gives each selected
+-    /// worker exactly one claim. Withdrawals clear the same mask.
+-    pub fn publish(self: *Handoff, work: *const Work, count: usize) void {
++    pub inline fn workerMask(count: usize) usize {
++        return (@as(usize, 1) << @intCast(count)) - 1;
++    }
++
++    /// Publish to standby workers and offer the remaining assignments for
++    /// claiming. A timeout withdraws any offers that were not claimed.
++    pub fn publish(self: *Handoff, work: *const Work, count: usize) usize {
+         self.work = work;
+         self.outstanding.store(@intCast(count), .monotonic);
+-        self.available.store((@as(usize, 1) << @intCast(count)) - 1, .release);
++        // A worker advertises standby before completing the previous team.
++        // Taking its bit commits it to the new assignment before it parks.
++        const warm = self.standby.swap(0, .release);
++        const cold = workerMask(count) & ~warm;
++        self.available.store(cold, .release);
++        return @popCount(cold);
++    }
++
++    pub inline fn enterStandby(self: *Handoff, bit: usize) void {
++        _ = self.standby.fetchOr(bit, .monotonic);
++    }
++
++    pub fn waitStandby(self: *Handoff, bit: usize, epoch: *const std.atomic.Value(u32), seen: u32, spins: usize) ?*const Work {
++        for (0..spins) |_| {
++            if (self.standby.load(.acquire) & bit == 0) return self.work;
++            if (epoch.load(.monotonic) != seen) break;
++            std.atomic.spinLoopHint();
++        }
++        // Only this worker can restore its bit. If the scope removed it
++        // first, this acquire also observes the newly published assignment.
++        return if (self.standby.fetchAnd(~bit, .acquire) & bit == 0) self.work else null;
+     }
+ 
+     pub inline fn hasAssignment(self: *const Handoff, bit: usize) bool {
+         return self.available.load(.monotonic) & bit != 0;
+     }
+ 
+-    pub inline fn claim(self: *Handoff, bit: usize) ?*const Work {
++    pub inline fn claim(self: *Handoff, bit: usize, io: std.Io) ?*const Work {
+         if (!self.hasAssignment(bit)) return null;
+-        return if (self.available.fetchAnd(~bit, .acquire) & bit != 0) self.work else null;
++        const previous = self.available.fetchAnd(~bit, .acquire);
++        if (previous & bit == 0) return null;
++        const work = self.work;
++        if (previous == bit) work.ready.set(io);
++        return work;
+     }
+ 
+-    pub fn takePending(self: *Handoff) u32 {
+-        return @popCount(self.available.swap(0, .acq_rel));
++    pub fn takePending(self: *Handoff) usize {
++        if (self.available.load(.monotonic) == 0) return 0;
++        return self.available.swap(0, .acq_rel);
+     }
+ 
+     pub fn remaining(self: *const Handoff) usize {
+@@ -75,17 +106,58 @@ test "withdrawing assignments leaves a claimed worker outstanding" {
+     }.run;
+     var handoff = Handoff{};
+     var context: u8 = 0;
+-    const work = Work{ .run = callback, .context = &context, .warm_spins = 0 };
+-    handoff.publish(&work, 3);
++    var ready: std.Io.Event = .unset;
++    const work = Work{ .run = callback, .context = &context, .ready = &ready, .warm_spins = 0 };
++    try std.testing.expectEqual(@as(usize, 3), handoff.publish(&work, 3));
+ 
+-    const taken = handoff.claim(Handoff.workerBit(1)).?;
++    const taken = handoff.claim(Handoff.workerBit(1), std.testing.io).?;
+     try std.testing.expect(taken == &work);
+     const withdrawn = handoff.takePending();
+-    try std.testing.expectEqual(@as(u32, 2), withdrawn);
+-    handoff.complete(std.testing.io, withdrawn);
++    try std.testing.expectEqual(Handoff.workerBit(0) | Handoff.workerBit(2), withdrawn);
++    try std.testing.expect(!ready.isSet());
++    try std.testing.expect(handoff.claim(Handoff.workerBit(2), std.testing.io) == null);
++    handoff.complete(std.testing.io, @popCount(withdrawn));
+     try std.testing.expectEqual(@as(usize, 1), handoff.remaining());
+ 
+     handoff.complete(std.testing.io, 1);
+     handoff.wait(std.testing.io, 0);
+     try std.testing.expectEqual(@as(usize, 0), handoff.remaining());
++
++    try std.testing.expectEqual(@as(usize, 2), handoff.publish(&work, 2));
++    try std.testing.expect(handoff.claim(Handoff.workerBit(1), std.testing.io) == &work);
++    try std.testing.expect(!ready.isSet());
++    try std.testing.expect(handoff.claim(Handoff.workerBit(0), std.testing.io) == &work);
++    try std.testing.expect(ready.isSet());
++    try std.testing.expectEqual(@as(usize, 0), handoff.takePending());
++    handoff.complete(std.testing.io, 2);
++}
++
++test "publishing assigns standby workers even when cold offers are withdrawn" {
++    const callback = struct {
++        fn run(_: *anyopaque, _: *anyopaque) void {}
++    }.run;
++    const io = std.testing.io;
++    var handoff = Handoff{};
++    var context: u8 = 0;
++    var ready: std.Io.Event = .unset;
++    const work = Work{ .run = callback, .context = &context, .ready = &ready, .warm_spins = 0 };
++    const epoch: std.atomic.Value(u32) = .init(1);
++    const first = Handoff.workerBit(0);
++    const second = Handoff.workerBit(1);
++    const third = Handoff.workerBit(2);
++
++    handoff.enterStandby(first);
++    handoff.enterStandby(second);
++    handoff.enterStandby(third);
++    try std.testing.expect(handoff.waitStandby(second, &epoch, 0, 1) == null);
++    try std.testing.expectEqual(@as(usize, 1), handoff.publish(&work, 3));
++    try std.testing.expectEqual(second, handoff.takePending());
++    handoff.complete(io, 1);
++    try std.testing.expect(handoff.waitStandby(first, &epoch, 0, 0) == &work);
++    try std.testing.expect(handoff.waitStandby(third, &epoch, 0, 1) == &work);
++    try std.testing.expect(!ready.isSet());
++    try std.testing.expectEqual(@as(usize, 2), handoff.remaining());
++
++    handoff.complete(io, 2);
++    handoff.wait(io, 0);
+ }

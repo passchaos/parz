@@ -631,37 +631,39 @@ pub fn Pool(comptime Ctx: type) type {
             self.wakeWorkersLocked(shared);
         }
 
-        /// Reserve the entire idle pool at an explicit scoped kickstart.
-        /// Already offered jobs and existing execution reservations take priority.
-        pub fn kickstartTeam(self: *Self, owner: *Worker(Ctx), count: usize, work: *const TeamWork, offered: *usize) bool {
-            if (count != self.spawned_background or count < 2 or count > team_handoff_mod.max_workers) return false;
+        /// Reserve the entire idle pool and return the number of lanes that
+        /// still need to claim an assignment. Existing queued work has priority.
+        pub fn kickstartTeam(self: *Self, owner: *Worker(Ctx), count: usize, work: *const TeamWork) ?usize {
+            if (count != self.spawned_background or count < 2 or count > team_handoff_mod.max_workers) return null;
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             if (self.team_reserved or self.ready_owners.head != null or self.is_stopping.load(.monotonic) or
                 !owner.active.load(.monotonic) or !owner.job_head.isTail() or !owner.shared_head.isTail())
-                return false;
+                return null;
 
             self.lockExecuteFree();
             if (self.execute_free_count != self.execute_states.len or count > self.execute_free_count) {
                 self.unlockExecuteFree();
-                return false;
+                return null;
             }
             self.team_execute_count = count;
             self.unlockExecuteFree();
             self.team_reserved = true;
-            offered.* = count;
-            self.team_handoff.publish(work, count);
-            self.wakeWorkersLocked(count);
-            return true;
+            const cold = self.team_handoff.publish(work, count);
+            self.wakeWorkersLocked(cold);
+            return cold;
         }
 
-        pub fn withdrawTeam(self: *Self) void {
-            const withdrawn = self.team_handoff.takePending();
-            if (withdrawn == 0) return;
-            self.team_handoff.complete(self.io, withdrawn);
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            self.returnTeamStatesLocked(withdrawn);
+        pub fn sealTeam(self: *Self, count: usize) usize {
+            const pending = self.team_handoff.takePending();
+            if (pending != 0) {
+                const withdrawn = @popCount(pending);
+                self.team_handoff.complete(self.io, withdrawn);
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                self.returnTeamStatesLocked(withdrawn);
+            }
+            return team_handoff_mod.Handoff.workerMask(count) & ~pending;
         }
 
         pub fn joinTeamHandoff(self: *Self, spins: usize) void {
@@ -706,24 +708,19 @@ pub fn Pool(comptime Ctx: type) type {
             self.workers_ready.post(self.io);
 
             const bit = team_handoff_mod.Handoff.workerBit(w.index);
-            var warm_spins: usize = 0;
-            var observed_epoch: u32 = 0;
+            var warm_assignment: ?*const TeamWork = null;
             while (true) {
-                while (warm_spins != 0 and !self.team_handoff.hasAssignment(bit) and
-                    self.ready_epoch.load(.monotonic) == observed_epoch) : (warm_spins -= 1)
-                {
-                    std.atomic.spinLoopHint();
-                }
-                if (self.team_handoff.claim(bit)) |work| {
-                    warm_spins = work.warm_spins;
+                if (warm_assignment orelse self.team_handoff.claim(bit, self.io)) |work| {
+                    const warm_spins = work.warm_spins;
                     var task = w.beginFlat();
                     work.run(@ptrCast(&task), work.context);
-                    observed_epoch = self.ready_epoch.load(.monotonic);
+                    const observed_epoch = self.ready_epoch.load(.monotonic);
+                    self.team_handoff.enterStandby(bit);
                     // No scope-owned data is used after completion.
                     self.team_handoff.complete(self.io, 1);
+                    warm_assignment = self.team_handoff.waitStandby(bit, &self.ready_epoch, observed_epoch, warm_spins);
                     continue;
                 }
-                warm_spins = 0;
 
                 self.mutex.lockUncancelable(self.io);
                 if (self.is_stopping.load(.monotonic)) {

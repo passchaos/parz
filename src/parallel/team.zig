@@ -28,7 +28,6 @@ const scope_spins: usize = switch (builtin.cpu.arch) {
     .aarch64, .aarch64_be => 4096,
     else => 128,
 };
-
 pub const WaitPolicy = enum {
     /// Release idle CPU time between rounds.
     passive,
@@ -77,6 +76,7 @@ pub fn Team(comptime Ctx: type) type {
         expected: usize = 0,
         joined: std.atomic.Value(usize) = .init(0),
         ready: std.Io.Event = .unset,
+        admitted_mask: usize = undefined,
         background_lanes: usize = 0,
         publication: Publication = .{},
         generation: u32 = 0,
@@ -104,7 +104,15 @@ pub fn Team(comptime Ctx: type) type {
         }
 
         fn directWorker(raw_task: *anyopaque, raw_team: *anyopaque) void {
-            workerLoop(@ptrCast(@alignCast(raw_task)), @ptrCast(@alignCast(raw_team)));
+            const task: *Task = @ptrCast(@alignCast(raw_task));
+            const self: *Self = @ptrCast(@alignCast(raw_team));
+            const io = task.worker.pool.io;
+            // The first generation also publishes the admitted mask.
+            // Its rank maps physical workers to contiguous lanes even
+            // if some assignments were withdrawn.
+            _ = waitForRound(&self.publication.token, 0, io, .active);
+            const lower_workers = (@as(usize, 1) << @intCast(task.worker.index)) - 1;
+            self.runRounds(task, @popCount(self.admitted_mask & lower_workers), io, .active);
         }
 
         fn workerLoop(task: *Task, self: *Self) void {
@@ -342,21 +350,25 @@ pub fn withTeam(
     var team = T{ .caller = caller, .wait_policy = options.wait_policy };
     if (requested == 0) return body(&team, shared);
 
-    const work = T.PoolType.TeamWork{
-        .context = @ptrCast(&team),
-        .run = T.directWorker,
-        .warm_spins = scope_spins * 4,
-    };
-    if (options.wait_policy == .active and options.startup_timeout_ns != 0 and pool.kickstartTeam(caller, requested, &work, &team.expected)) {
-        for (team.completions[0 .. team.expected + 1]) |*slot| slot.epoch = .init(0);
-        waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns, options.wait_policy);
-        team.background_lanes = team.joined.fetchOr(sealed, .acq_rel);
-        if (team.background_lanes != team.expected) pool.withdrawTeam();
-        defer {
-            if (team.background_lanes != 0) _ = team.publish(stop_generation | ticket_bit, team.background_lanes, 0);
-            pool.joinTeamHandoff(scope_spins);
+    if (options.wait_policy == .active and options.startup_timeout_ns != 0) {
+        const work = T.PoolType.TeamWork{
+            .context = @ptrCast(&team),
+            .run = T.directWorker,
+            .ready = &team.ready,
+            .warm_spins = scope_spins * 4,
+        };
+        if (pool.kickstartTeam(caller, requested, &work)) |cold| {
+            team.expected = requested;
+            for (team.completions[0 .. requested + 1]) |*slot| slot.epoch = .init(0);
+            if (cold != 0) waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns, options.wait_policy);
+            team.admitted_mask = pool.sealTeam(requested);
+            team.background_lanes = @popCount(team.admitted_mask);
+            defer {
+                if (team.background_lanes != 0) _ = team.publish(stop_generation | ticket_bit, team.background_lanes, 0);
+                pool.joinTeamHandoff(scope_spins);
+            }
+            return body(&team, shared);
         }
-        return body(&team, shared);
     }
 
     var task = caller.beginFlat();

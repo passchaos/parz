@@ -61,20 +61,21 @@ const Run = struct {
         const State = struct {
             run: *Run,
             latencies: []i96,
-            ready: std.atomic.Value(usize) = .init(0),
-            start: std.atomic.Value(bool) = .init(false),
+            ready: std.Io.Semaphore = .{},
+            start: std.Io.Event = .unset,
             stop: std.atomic.Value(bool) = .init(false),
             failed: std.atomic.Value(bool) = .init(false),
             sums: [max_callers]u64 = @splat(0),
 
             fn caller(shared: *@This(), index: usize) void {
+                const io = shared.run.io;
                 pin(shared.run.cpus[index]) catch {
                     shared.failed.store(true, .release);
-                    _ = shared.ready.fetchAdd(1, .release);
+                    shared.ready.post(io);
                     return;
                 };
-                _ = shared.ready.fetchAdd(1, .release);
-                while (!shared.start.load(.acquire)) std.atomic.spinLoopHint();
+                shared.ready.post(io);
+                shared.start.waitUncancelable(io);
                 if (shared.stop.load(.acquire)) return;
                 var sum: u64 = 0;
                 for (0..shared.run.iterations) |call| {
@@ -103,14 +104,15 @@ const Run = struct {
         defer for (threads[0..spawned]) |thread| thread.join();
         errdefer {
             state.stop.store(true, .release);
-            state.start.store(true, .release);
+            state.start.set(self.io);
         }
         for (threads[0..self.callers], 0..) |*thread, index| {
             thread.* = try std.Thread.spawn(.{}, State.caller, .{ &state, index });
             spawned += 1;
         }
-        while (state.ready.load(.acquire) != self.callers) std.atomic.spinLoopHint();
-        state.start.store(true, .release);
+        // The coordinator shares a CPU with the last caller.
+        for (0..self.callers) |_| state.ready.waitUncancelable(self.io);
+        state.start.set(self.io);
         for (threads[0..spawned]) |thread| thread.join();
         spawned = 0;
         if (state.failed.load(.acquire)) return error.CallerFailed;

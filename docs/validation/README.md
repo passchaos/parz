@@ -5,6 +5,9 @@ summaries where applicable, and raw logs, patches, or assembly snapshots. The
 reports describe the code state and host at measurement time; re-run the
 benchmarks to verify a claim on another machine.
 
+- [2026-12-31 standby workers for active scopes](2026-12-31-team-standby/README.md)
+  covers short batches against OpenMP and Rayon, resident rounds, and the
+  adaptive handoff latency and idle CPU tradeoff on three devices.
 - Busy admission, narrow rounds, adaptive wait, and real Veyra workloads
   on three devices. [2026-12-31 scoped dispatch latency](2026-12-31-team-latency/README.md)
 - [2026-12-31 scoped teams and OpenMP](2026-12-31-openmp/README.md)

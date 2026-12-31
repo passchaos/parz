@@ -9,11 +9,13 @@ const waiting: u32 = 1 << 31;
 pub const Work = struct {
     context: *anyopaque,
     run: *const fn (*anyopaque, *anyopaque) void,
+    ready: *std.Io.Event,
     warm_spins: usize,
 };
 
 pub const Handoff = struct {
     available: std.atomic.Value(usize) = .init(0),
+    standby: std.atomic.Value(usize) = .init(0),
     work: *const Work = undefined,
     outstanding: std.atomic.Value(u32) = .init(0),
 
@@ -21,25 +23,54 @@ pub const Handoff = struct {
         return if (index < max_workers) @as(usize, 1) << @intCast(index) else 0;
     }
 
-    /// The available mask publishes the assignment and gives each selected
-    /// worker exactly one claim. Withdrawals clear the same mask.
-    pub fn publish(self: *Handoff, work: *const Work, count: usize) void {
+    pub inline fn workerMask(count: usize) usize {
+        return (@as(usize, 1) << @intCast(count)) - 1;
+    }
+
+    /// Publish to standby workers and offer the remaining assignments for
+    /// claiming. A timeout withdraws any offers that were not claimed.
+    pub fn publish(self: *Handoff, work: *const Work, count: usize) usize {
         self.work = work;
         self.outstanding.store(@intCast(count), .monotonic);
-        self.available.store((@as(usize, 1) << @intCast(count)) - 1, .release);
+        // A worker advertises standby before completing the previous team.
+        // Taking its bit commits it to the new assignment before it parks.
+        const warm = self.standby.swap(0, .release);
+        const cold = workerMask(count) & ~warm;
+        self.available.store(cold, .release);
+        return @popCount(cold);
+    }
+
+    pub inline fn enterStandby(self: *Handoff, bit: usize) void {
+        _ = self.standby.fetchOr(bit, .monotonic);
+    }
+
+    pub fn waitStandby(self: *Handoff, bit: usize, epoch: *const std.atomic.Value(u32), seen: u32, spins: usize) ?*const Work {
+        for (0..spins) |_| {
+            if (self.standby.load(.acquire) & bit == 0) return self.work;
+            if (epoch.load(.monotonic) != seen) break;
+            std.atomic.spinLoopHint();
+        }
+        // Only this worker can restore its bit. If the scope removed it
+        // first, this acquire also observes the newly published assignment.
+        return if (self.standby.fetchAnd(~bit, .acquire) & bit == 0) self.work else null;
     }
 
     pub inline fn hasAssignment(self: *const Handoff, bit: usize) bool {
         return self.available.load(.monotonic) & bit != 0;
     }
 
-    pub inline fn claim(self: *Handoff, bit: usize) ?*const Work {
+    pub inline fn claim(self: *Handoff, bit: usize, io: std.Io) ?*const Work {
         if (!self.hasAssignment(bit)) return null;
-        return if (self.available.fetchAnd(~bit, .acquire) & bit != 0) self.work else null;
+        const previous = self.available.fetchAnd(~bit, .acquire);
+        if (previous & bit == 0) return null;
+        const work = self.work;
+        if (previous == bit) work.ready.set(io);
+        return work;
     }
 
-    pub fn takePending(self: *Handoff) u32 {
-        return @popCount(self.available.swap(0, .acq_rel));
+    pub fn takePending(self: *Handoff) usize {
+        if (self.available.load(.monotonic) == 0) return 0;
+        return self.available.swap(0, .acq_rel);
     }
 
     pub fn remaining(self: *const Handoff) usize {
@@ -75,17 +106,58 @@ test "withdrawing assignments leaves a claimed worker outstanding" {
     }.run;
     var handoff = Handoff{};
     var context: u8 = 0;
-    const work = Work{ .run = callback, .context = &context, .warm_spins = 0 };
-    handoff.publish(&work, 3);
+    var ready: std.Io.Event = .unset;
+    const work = Work{ .run = callback, .context = &context, .ready = &ready, .warm_spins = 0 };
+    try std.testing.expectEqual(@as(usize, 3), handoff.publish(&work, 3));
 
-    const taken = handoff.claim(Handoff.workerBit(1)).?;
+    const taken = handoff.claim(Handoff.workerBit(1), std.testing.io).?;
     try std.testing.expect(taken == &work);
     const withdrawn = handoff.takePending();
-    try std.testing.expectEqual(@as(u32, 2), withdrawn);
-    handoff.complete(std.testing.io, withdrawn);
+    try std.testing.expectEqual(Handoff.workerBit(0) | Handoff.workerBit(2), withdrawn);
+    try std.testing.expect(!ready.isSet());
+    try std.testing.expect(handoff.claim(Handoff.workerBit(2), std.testing.io) == null);
+    handoff.complete(std.testing.io, @popCount(withdrawn));
     try std.testing.expectEqual(@as(usize, 1), handoff.remaining());
 
     handoff.complete(std.testing.io, 1);
     handoff.wait(std.testing.io, 0);
     try std.testing.expectEqual(@as(usize, 0), handoff.remaining());
+
+    try std.testing.expectEqual(@as(usize, 2), handoff.publish(&work, 2));
+    try std.testing.expect(handoff.claim(Handoff.workerBit(1), std.testing.io) == &work);
+    try std.testing.expect(!ready.isSet());
+    try std.testing.expect(handoff.claim(Handoff.workerBit(0), std.testing.io) == &work);
+    try std.testing.expect(ready.isSet());
+    try std.testing.expectEqual(@as(usize, 0), handoff.takePending());
+    handoff.complete(std.testing.io, 2);
+}
+
+test "publishing assigns standby workers even when cold offers are withdrawn" {
+    const callback = struct {
+        fn run(_: *anyopaque, _: *anyopaque) void {}
+    }.run;
+    const io = std.testing.io;
+    var handoff = Handoff{};
+    var context: u8 = 0;
+    var ready: std.Io.Event = .unset;
+    const work = Work{ .run = callback, .context = &context, .ready = &ready, .warm_spins = 0 };
+    const epoch: std.atomic.Value(u32) = .init(1);
+    const first = Handoff.workerBit(0);
+    const second = Handoff.workerBit(1);
+    const third = Handoff.workerBit(2);
+
+    handoff.enterStandby(first);
+    handoff.enterStandby(second);
+    handoff.enterStandby(third);
+    try std.testing.expect(handoff.waitStandby(second, &epoch, 0, 1) == null);
+    try std.testing.expectEqual(@as(usize, 1), handoff.publish(&work, 3));
+    try std.testing.expectEqual(second, handoff.takePending());
+    handoff.complete(io, 1);
+    try std.testing.expect(handoff.waitStandby(first, &epoch, 0, 0) == &work);
+    try std.testing.expect(handoff.waitStandby(third, &epoch, 0, 1) == &work);
+    try std.testing.expect(!ready.isSet());
+    try std.testing.expectEqual(@as(usize, 2), handoff.remaining());
+
+    handoff.complete(io, 2);
+    handoff.wait(io, 0);
 }
