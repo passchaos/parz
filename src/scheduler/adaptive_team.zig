@@ -4,10 +4,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-pub const Result = struct {
-    bytes: [32]u8 align(16) = undefined,
-};
-
 pub const max_workers = @min(63, @bitSizeOf(usize) - 1);
 const count_mask: usize = std.math.maxInt(u6);
 const present_step: usize = 1 << 6;
@@ -35,10 +31,7 @@ pub fn AdaptiveTeam(comptime Task: type) type {
             run: Run,
             context: *anyopaque,
         };
-        pub const Completion = struct {
-            epoch: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
-            result: Result = .{},
-        };
+        pub const Completion = @import("team_slot.zig").Slot;
         pub const Round = struct { generation: u32, tickets: bool };
         const Ticket = struct { lane: usize, generation: u32, relay: u32 };
 

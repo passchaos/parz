@@ -174,7 +174,7 @@ fn foldStaticTeam(
 ) T {
     const Task = @TypeOf(task.*);
     const State = struct {
-        team: @TypeOf(team),
+        slots: [*]@TypeOf(team.*).PoolType.TeamSlot,
         runner: @TypeOf(runner),
         size: usize,
         extra: usize,
@@ -183,18 +183,22 @@ fn foldStaticTeam(
             const self: *@This() = @ptrCast(@alignCast(raw));
             const start = index * self.size + @min(index, self.extra);
             const chunk = Chunk{ .start = start, .end = start + self.size + @intFromBool(index < self.extra) };
-            self.team.foldResult(T, index).* = t.call(T, exec, Input{ .runner = self.runner, .chunk = chunk });
+            const result: *T = @ptrCast(&self.slots[index].result.bytes);
+            result.* = t.call(T, exec, Input{ .runner = self.runner, .chunk = chunk });
         }
     };
-    // A background lane publishes its value and completion on one cache
-    // line. Keep the slots borrowed through the last user combine, which may
+    // Keep the slots borrowed through the last user combine, which may
     // itself dispatch a nested fold on the owner.
     team.fold_results_in_use = true;
     defer team.fold_results_in_use = false;
-    var state = State{ .team = team, .runner = runner, .size = count / lanes, .extra = count % lanes };
+    const slots = team.foldSlots();
+    var state = State{ .slots = slots, .runner = runner, .size = count / lanes, .extra = count % lanes };
     team.dispatch(task, &state, lanes, State.run);
     var total = identity;
-    for (0..lanes) |lane| total = combine(total, team.foldResult(T, lane).*);
+    for (slots[0..lanes]) |*slot| {
+        const result: *const T = @ptrCast(&slot.result.bytes);
+        total = combine(total, result.*);
+    }
     return total;
 }
 

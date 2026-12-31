@@ -33,9 +33,7 @@ pub fn ActiveTeam(comptime Task: type) type {
             command: Command = undefined,
         };
 
-        pub const Completion = struct {
-            epoch: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
-        };
+        pub const Completion = @import("team_slot.zig").Slot;
         admitted: std.Io.Event = .unset,
         publication: Publication = .{},
         generation: u32 = 0,
@@ -124,7 +122,6 @@ pub fn ActiveTeam(comptime Task: type) type {
             if (comptime max_workers == 0) unreachable;
             const token = &self.publication.token;
             const index: usize = @ctz(bit);
-            const completion = &self.completions[index].epoch;
             var seen: u32 = 0;
             var seen_ready = ready_epoch.load(.monotonic);
             var spins = warm_spins;
@@ -142,7 +139,7 @@ pub fn ActiveTeam(comptime Task: type) type {
                         }
                         // From this point on the worker only reads pool
                         // storage, even if the caller closes this scope.
-                        completion.store(generation, .release);
+                        self.completions[rank].epoch.store(generation, .release);
                     }
                 } else if (word & reserved == 0) {
                     if (spins == 0 or ready_epoch.load(.monotonic) != seen_ready) {
@@ -182,23 +179,14 @@ pub fn ActiveTeam(comptime Task: type) type {
             // last selected at the previous wrap.
             for (self.completions) |*slot| slot.epoch.store(0, .monotonic);
             self.publishToken(fence, enrolled, width, partial);
-            self.wait(enrolled, width, partial, fence);
+            self.wait(width, fence);
             self.next_fence = if (fence == first_fence) second_fence else first_fence;
             return 1;
         }
 
-        pub fn wait(self: *Self, enrolled: usize, width: usize, partial: bool, generation: u32) void {
-            if (!partial) {
-                for (self.completions[0..width]) |*slot| {
-                    while (slot.epoch.load(.acquire) != generation) std.atomic.spinLoopHint();
-                }
-                return;
-            }
-            var remaining = enrolled;
-            for (0..width) |_| {
-                const completion = &self.completions[@ctz(remaining)].epoch;
-                while (completion.load(.acquire) != generation) std.atomic.spinLoopHint();
-                remaining &= remaining - 1;
+        pub fn wait(self: *Self, width: usize, generation: u32) void {
+            for (self.completions[0..width]) |*slot| {
+                while (slot.epoch.load(.acquire) != generation) std.atomic.spinLoopHint();
             }
         }
     };
@@ -240,18 +228,18 @@ test "active round fences include skipped physical lanes after partial admission
 
     for (0..4) |_| {
         mailbox.generation = first_fence - 2;
-        completions[2].epoch.store(1, .monotonic);
+        completions[1].epoch.store(1, .monotonic);
         var frame = Probe.Frame{};
         var stamp = mailbox.publish(enrolled, 1, true, &frame, Probe.run);
-        mailbox.wait(enrolled, 1, true, stamp);
+        mailbox.wait(1, stamp);
         const fence = mailbox.next_fence;
         stamp = mailbox.publish(enrolled, 1, true, &frame, Probe.run);
-        mailbox.wait(enrolled, 1, true, stamp);
+        mailbox.wait(1, stamp);
         try std.testing.expectEqual(@as(u32, 1), stamp);
-        try std.testing.expectEqual(fence, completions[2].epoch.load(.acquire));
+        try std.testing.expectEqual(fence, completions[1].epoch.load(.acquire));
         try std.testing.expectEqual([2]usize{ 22, 0 }, frame.sums);
         stamp = mailbox.publish(enrolled, 2, true, &frame, Probe.run);
-        mailbox.wait(enrolled, 2, true, stamp);
+        mailbox.wait(2, stamp);
         try std.testing.expectEqual([2]usize{ 33, 29 }, frame.sums);
     }
 }

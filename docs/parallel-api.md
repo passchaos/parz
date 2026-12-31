@@ -182,6 +182,9 @@ then releases the capacity and the workers can briefly poll for the
 next scope. Admission still waits up to `startup_timeout_ns` for
 parked workers. The pool allocates the completion slots during
 `Pool.init`, bounded by the worker and execution-state budgets.
+A static fold with one chunk per lane can store its result beside the
+completion epoch. The caller combines the results in chunk order after
+the round completes.
 
 An adaptive scope with `.startup = .on_demand` can reserve the whole idle
 pool and enter its body with the granted logical width. A round with parked

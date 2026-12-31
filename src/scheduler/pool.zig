@@ -40,7 +40,7 @@ pub fn Pool(comptime Ctx: type) type {
         pub const TaskType = Task(Ctx);
         pub const FutureType = Future;
         pub const TeamWork = team_handoff_mod.Work;
-        pub const TeamResult = adaptive_team_mod.Result;
+        pub const TeamSlot = @import("team_slot.zig").Slot;
         pub const max_active_workers = active_team_mod.max_workers;
         const ActiveTeam = active_team_mod.ActiveTeam(Task(Ctx));
         const AdaptiveTeam = adaptive_team_mod.AdaptiveTeam(Task(Ctx));
@@ -160,7 +160,7 @@ pub fn Pool(comptime Ctx: type) type {
             const execute_states = try allocator.alloc(ExecuteState, options.max_execute_states);
             errdefer allocator.free(execute_states);
             const team_capacity = @min(background_count, execute_states.len, max_active_workers);
-            const active_completions = try allocator.alloc(ActiveTeam.Completion, if (team_capacity < 2) 0 else team_capacity);
+            const active_completions = try allocator.alloc(ActiveTeam.Completion, if (team_capacity < 2) 0 else team_capacity + 1);
             errdefer allocator.free(active_completions);
             @memset(active_completions, .{});
             const adaptive_capacity = @min(background_count, execute_states.len, adaptive_team_mod.max_workers);
@@ -683,7 +683,7 @@ pub fn Pool(comptime Ctx: type) type {
         }
 
         pub fn kickstartActiveTeam(self: *Self, owner: *Worker(Ctx), count: usize) ?usize {
-            if (count != self.spawned_background or count < 2 or count > self.active_team.completions.len) return null;
+            if (count != self.spawned_background or count < 2 or count >= self.active_team.completions.len) return null;
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             if (!self.reserveTeamLocked(owner, count)) return null;

@@ -64,13 +64,10 @@ pub fn Team(comptime Ctx: type) type {
         const Future = core.Future(Ctx, *Self, void);
         const Worker = core.Worker(Ctx);
         const Run = *const fn (*Task, *anyopaque, usize) void;
-        const FoldResult = PoolType.TeamResult;
+        const FoldResult = PoolType.TeamSlot.Result;
         pub const fold_result_bytes = @sizeOf(FoldResult);
         pub const fold_result_alignment = @alignOf(FoldResult);
-        const Completion = struct {
-            epoch: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
-            result: FoldResult = .{},
-        };
+        const Completion = PoolType.TeamSlot;
         const Command = struct {
             run: Run,
             context: *anyopaque,
@@ -95,7 +92,7 @@ pub fn Team(comptime Ctx: type) type {
         next_fence: u32 = first_fence,
         running: bool = false,
         fold_results_in_use: bool = false,
-        completions: [max_lanes]Completion = undefined,
+        completions: *[max_lanes]Completion = undefined,
 
         /// Number of lanes available to a flat call. A nested call on the
         /// owner uses the current lane while a command is in flight.
@@ -103,11 +100,12 @@ pub fn Team(comptime Ctx: type) type {
             return if (self.running) 1 else self.background_lanes + 1;
         }
 
-        pub fn foldResult(self: *Self, comptime T: type, lane: usize) *T {
-            comptime std.debug.assert(@sizeOf(T) <= fold_result_bytes and @alignOf(T) <= fold_result_alignment);
-            if (self.pooled_adaptive)
-                return @ptrCast(&self.caller.pool.adaptive_team.completions[lane].result.bytes);
-            return @ptrCast(&self.completions[lane].result.bytes);
+        pub fn foldSlots(self: *Self) [*]Completion {
+            if (comptime PoolType.max_active_workers != 0) {
+                if (self.active_participants != 0) return self.caller.pool.active_team.completions.ptr;
+            }
+            if (self.pooled_adaptive) return self.caller.pool.adaptive_team.completions.ptr;
+            return self.completions;
         }
 
         fn joinTeam(self: *Self) ?usize {
@@ -349,7 +347,7 @@ pub fn Team(comptime Ctx: type) type {
             const mailbox = &self.caller.pool.active_team;
             const generation = mailbox.publish(enrolled, background, partial, context, run);
             run(task, context, background);
-            mailbox.wait(enrolled, background, partial, generation);
+            mailbox.wait(background, generation);
         }
     };
 }
@@ -412,28 +410,44 @@ pub fn withTeam(
                 }
             }
         } else {
-            const work = T.PoolType.TeamWork{
-                .context = @ptrCast(&team),
-                .run = T.directWorker,
-                .ready = &team.ready,
-                .warm_spins = scope_spins * 4,
-            };
-            if (pool.kickstartTeam(caller, requested, &work)) |cold| {
-                team.expected = requested;
-                for (team.completions[0 .. requested + 1]) |*slot| slot.epoch = .init(0);
-                if (cold != 0) waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns, options.wait_policy);
-                team.admitted_mask = pool.sealTeam(requested);
-                team.background_lanes = @popCount(team.admitted_mask);
-                defer {
-                    if (team.background_lanes != 0) _ = team.publish(stop_generation | ticket_bit, team.background_lanes, 0);
-                    pool.joinTeamHandoff(scope_spins);
-                }
-                return body(&team, shared);
-            }
+            if (tryWithDirectTeam(&team, options, requested, shared, body)) |called| return called.result;
         }
     }
 
     return withOfferedTeam(&team, options, requested, shared, body);
+}
+
+noinline fn tryWithDirectTeam(
+    team: anytype,
+    options: Options,
+    requested: usize,
+    shared: anytype,
+    comptime body: anytype,
+) ?struct { result: @typeInfo(@TypeOf(body)).@"fn".return_type.? } {
+    const T = @TypeOf(team.*);
+    const caller = team.caller;
+    const pool = caller.pool;
+    var completions: [max_lanes]T.Completion = undefined;
+    team.completions = &completions;
+    const work = T.PoolType.TeamWork{
+        .context = @ptrCast(team),
+        .run = T.directWorker,
+        .ready = &team.ready,
+        .warm_spins = scope_spins * 4,
+    };
+    if (pool.kickstartTeam(caller, requested, &work)) |cold| {
+        team.expected = requested;
+        for (team.completions[0 .. requested + 1]) |*slot| slot.epoch = .init(0);
+        if (cold != 0) waitForAdmission(&team.ready, pool.io, options.startup_timeout_ns, options.wait_policy);
+        team.admitted_mask = pool.sealTeam(requested);
+        team.background_lanes = @popCount(team.admitted_mask);
+        defer {
+            if (team.background_lanes != 0) _ = team.publish(stop_generation | ticket_bit, team.background_lanes, 0);
+            pool.joinTeamHandoff(scope_spins);
+        }
+        return .{ .result = body(team, shared) };
+    }
+    return null;
 }
 
 noinline fn withOfferedTeam(
@@ -446,6 +460,8 @@ noinline fn withOfferedTeam(
     const T = @TypeOf(team.*);
     const caller = team.caller;
     const pool = caller.pool;
+    var completions: [max_lanes]T.Completion = undefined;
+    team.completions = &completions;
     var task = caller.beginFlat();
     var jobs: [max_lanes - 1]T.Future = undefined;
     for (jobs[0..requested]) |*job| job.initFork(&task, T.workerLoop, team);
@@ -693,11 +709,12 @@ test "scoped adaptive dispatch runs each unclaimed slot once on the caller" {
     const caller = pool.claimFlatCaller().?;
     defer pool.releaseCaller(caller);
     var task = caller.beginFlat();
+    var completions: [max_lanes]Team(void).Completion = @splat(.{});
     var team = Team(void){
         .caller = caller,
         .background_lanes = 3,
         .wait_policy = .adaptive,
-        .completions = @splat(.{}),
+        .completions = &completions,
     };
     // Model a parked team whose workers haven't returned from the wake yet.
     team.publication.token.store(parked_bit, .monotonic);
@@ -954,7 +971,11 @@ test "scoped team keeps ordered results when a combine runs another fold" {
         try pool.start();
         const caller = pool.claimFlatCaller().?;
         defer pool.releaseCaller(caller);
-        try withTeam(caller, .{ .startup_timeout_ns = std.time.ns_per_s }, {}, Check.run);
+        for ([_]Options{
+            .{ .startup_timeout_ns = std.time.ns_per_s },
+            .{ .wait_policy = .active, .startup_timeout_ns = std.time.ns_per_s },
+            .{ .wait_policy = .adaptive, .startup = .on_demand },
+        }) |options| try withTeam(caller, options, {}, Check.run);
     }
 }
 
